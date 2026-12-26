@@ -833,7 +833,8 @@ class InstallDetailsPage(Adw.NavigationPage):
         return row
 
     def _row(self, title, value="", tooltip=None):
-        row = Adw.ActionRow(title=title, subtitle=GLib.markup_escape_text(value))
+        # Package metadata and file names are plain text, including literal '&' and '<'.
+        row = Adw.ActionRow(use_markup=False, title=title, subtitle=value)
         row.set_subtitle_selectable(True)
         row.set_tooltip_text(tooltip)
         self.group.add(row)
@@ -855,7 +856,7 @@ class InstallDetailsPage(Adw.NavigationPage):
             (self.version_row, version),
             (self.details_row, package),
         ):
-            row.set_subtitle(GLib.markup_escape_text(value))
+            row.set_subtitle(value)
             row.set_visible(bool(value))
 
     def _build_file(self, path):

@@ -13,6 +13,9 @@
   screenshot navigation, download cancellation and inactivity timeouts. Visual
   checks covered single and multiple sources, both color schemes, 360-pixel
   windows and right-to-left menus.
+- The installation page passed focused GTK checks on Ubuntu 24.04, Debian 13
+  and Fedora 45 with literal ampersands in developer names and markup disabled
+  for package details.
 - Cached Flatpak metadata distinguished installed sizes from download sizes for
   Firefox in Fedora Flatpaks and Flathub. PackageKit reported the installed RPM
   size for Firefox and separate installed and download sizes for GNOME Chess.

@@ -534,7 +534,8 @@ def activate(app):
         ]
         assert details.candidate == install_fixture["system"]
         assert details.developer_row.get_title() == "Developer"
-        assert details.developer_row.get_subtitle() == "Mozilla &amp; contributors"
+        assert not details.developer_row.get_use_markup()
+        assert details.developer_row.get_subtitle() == "Mozilla & contributors"
         assert details.version_row.get_subtitle() == "142.0"
         assert details.size_row.get_title() == "Estimated Installed Size"
         assert details.size_row.get_subtitle() == GLib.format_size(350000000)
