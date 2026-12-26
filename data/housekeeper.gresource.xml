@@ -19,6 +19,8 @@
     <file alias="icons/scalable/actions/housekeeper-folder-symbolic.svg">icons/adwaita/folder-symbolic.svg</file>
     <file alias="icons/scalable/actions/housekeeper-go-next-symbolic.svg">icons/adwaita/go-next-symbolic.svg</file>
     <file alias="icons/scalable/actions/housekeeper-go-next-symbolic-rtl.svg">icons/adwaita/go-next-symbolic-rtl.svg</file>
+    <file alias="icons/scalable/actions/housekeeper-go-previous-symbolic.svg">icons/adwaita/go-next-symbolic-rtl.svg</file>
+    <file alias="icons/scalable/actions/housekeeper-go-previous-symbolic-rtl.svg">icons/adwaita/go-next-symbolic.svg</file>
     <file alias="icons/scalable/actions/housekeeper-install-apps-symbolic.svg">icons/scalable/actions/install-apps-symbolic.svg</file>
     <file alias="icons/scalable/actions/housekeeper-list-add-symbolic.svg">icons/adwaita/list-add-symbolic.svg</file>
     <file alias="icons/scalable/actions/housekeeper-network-server-symbolic.svg">icons/adwaita/network-server-symbolic.svg</file>

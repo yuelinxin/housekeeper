@@ -112,6 +112,8 @@ def test_release_notes_for_current_version_include_installation():
         [sys.executable, str(ROOT / "build-aux/release_notes.py"), VERSION], cwd=ROOT, text=True
     )
     assert f"housekeeper-{VERSION}-1-any.pkg.tar.zst" in output
+    for distro in assets["DEBIAN"]:
+        assert f"housekeeper_{VERSION}-1+{distro}_all.deb" in output
     assert "## 0.3.6" not in output and "## Installation" in output
 
 

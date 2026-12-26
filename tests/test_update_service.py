@@ -351,17 +351,70 @@ def test_install_is_serialized_and_can_be_cancelled_before_start(service, monkey
     assert results[0].outcome == Outcome.CANCELLED
 
 
+def search_workers(value):
+    for name, executor in value.search_executors.items():
+        executor.shutdown()
+        value.search_executors[name] = Executor()
+    return value.search_executors
+
+
+def test_install_search_streams_while_another_source_is_blocked(monkeypatch):
+    from queue import Queue
+    from threading import Event
+
+    from housekeeper.installations import Installer
+
+    # Model GTK's main loop and keep the first source waiting for a second remote.
+    queued = Queue()
+    value = InventoryService(lambda fn, *args: queued.put((fn, args)))
+    started, release = Event(), Event()
+    seen = []
+
+    def search(_worker, source, query, partial):
+        if source == "flatpak":
+            partial(("first",))
+            started.set()
+            assert release.wait(5)
+            return ("first", "second")
+        assert started.wait(5)
+        return (query,)
+
+    def deliver():
+        fn, args = queued.get(timeout=5)
+        fn(*args)
+
+    monkeypatch.setattr(Installer, "search", search)
+    try:
+        value.search_apps(
+            "notes",
+            ("flatpak", "rpm"),
+            lambda *args: seen.append(args),
+            lambda: seen.append("done"),
+            pytest.fail,
+        )
+        deliver()
+        deliver()
+        assert seen == [("flatpak", ("first",), None), ("rpm", ("notes",), None)]
+        assert value.install_search is not None and not value.busy
+        release.set()
+        deliver()
+        assert seen[2:] == [("flatpak", ("first", "second"), None), "done"]
+        assert value.install_search is None
+    finally:
+        release.set()
+        value.close()
+
+
 def test_new_install_search_cancels_previous_and_close_cancels_pending(service, monkeypatch):
     from housekeeper.installations import Installer
 
     value, _provider = service
-    value.search_executor.shutdown()
-    value.search_executor = Executor()
+    searches = search_workers(value)
     searched, found = [], []
     monkeypatch.setattr(
         Installer,
         "search",
-        lambda _self, source, query: searched.append((source, query)) or (query,),
+        lambda _self, source, query, _partial: searched.append((source, query)) or (query,),
     )
 
     def search(query, sources=("rpm",)):
@@ -373,29 +426,31 @@ def test_new_install_search_cancels_previous_and_close_cancels_pending(service, 
             pytest.fail,
         )
 
-    search("old")
-    old, future = value.install_search
+    search("old", ("flatpak", "rpm"))
+    old, pending = value.install_search
     search("new", ("flatpak", "rpm"))
-    assert old.cancel.is_cancelled() and future.cancelled()
-    value.search_executor.finish()
-    value.search_executor.finish()
-    assert searched == [("flatpak", "new"), ("rpm", "new")]
-    assert found == [("flatpak", ("new",), None), ("rpm", ("new",), None), "done"]
-    assert not value.busy
-    search("closing")
-    pending, future = value.install_search
+    assert old.cancel.is_cancelled() and all(f.cancelled() for f in pending.values())
+    searches["native"].finish()
+    searches["native"].finish()
+    # The second source returns while the preferred source has not even run.
+    assert found == [("rpm", ("new",), None)] and not value.busy
+    searches["flatpak"].finish()
+    searches["flatpak"].finish()
+    assert searched == [("rpm", "new"), ("flatpak", "new")]
+    assert found == [("rpm", ("new",), None), ("flatpak", ("new",), None), "done"]
+    search("closing", ("snap", "flatpak", "rpm"))
+    worker, pending = value.install_search
     value.close()
-    assert pending.cancel.is_cancelled() and future.cancelled()
+    assert worker.cancel.is_cancelled() and all(f.cancelled() for f in pending.values())
 
 
 def test_an_unavailable_source_does_not_stop_the_others(service, monkeypatch):
     from housekeeper.installations import Installer
 
     value, _provider = service
-    value.search_executor.shutdown()
-    value.search_executor = Executor()
+    searches = search_workers(value)
 
-    def search(_self, source, query):
+    def search(_self, source, query, _partial):
         if source == "snap":
             raise ManagementError("Snap is not available on this system.")
         return (source,)
@@ -409,7 +464,8 @@ def test_an_unavailable_source_does_not_stop_the_others(service, monkeypatch):
         lambda: found.append("done"),
         errors.append,
     )
-    value.search_executor.finish()
+    searches["snap"].finish()
+    searches["flatpak"].finish()
     assert found == [
         ("snap", (), "Snap is not available on this system."),
         ("flatpak", ("flatpak",), None),
@@ -417,33 +473,71 @@ def test_an_unavailable_source_does_not_stop_the_others(service, monkeypatch):
     ]
     # A query that no source accepts is one failure, not one per source.
     value.search_apps("x", ("snap", "flatpak"), pytest.fail, pytest.fail, errors.append)
-    value.search_executor.finish()
     assert errors == ["Enter at least two characters of an app name."]
+
+
+def test_package_size_is_optional_and_cancelled_reads_are_ignored(service, monkeypatch):
+    from gi.repository import Gio
+
+    value, _ = service
+    native = search_workers(value)["native"]
+    sizes = []
+    calls = []
+
+    def read(candidate, cancel):
+        calls.append(candidate)
+        if candidate == "unavailable":
+            raise ManagementError("Unavailable")
+        if candidate == "stale":
+            cancel.cancel()
+        return 12000
+
+    monkeypatch.setattr("housekeeper.providers.install.package_installed_size", read)
+    for candidate in ("queued", "stale", "available", "unavailable"):
+        cancel = Gio.Cancellable()
+        value.load_package_size(candidate, cancel, sizes.append)
+        assert not value.busy and value.install_search is None
+        if candidate == "queued":
+            cancel.cancel()
+        native.finish()
+    assert calls == ["stale", "available", "unavailable"]
+    assert sizes == [12000, None]
+
+
+def test_appimage_size_uses_the_selected_file(service, tmp_path):
+    from gi.repository import Gio
+
+    value, _ = service
+    native = search_workers(value)["native"]
+    path = tmp_path / "Example.AppImage"
+    path.write_bytes(b"example")
+    sizes = []
+    value.load_appimage_size(str(path), Gio.Cancellable(), sizes.append)
+    native.finish()
+    assert sizes == [7]
 
 
 def test_reading_an_install_file_uses_the_search_worker(service, monkeypatch):
     from housekeeper.installations import Installer
 
     value, _provider = service
-    value.search_executor.shutdown()
-    value.search_executor = Executor()
+    searches = search_workers(value)
     monkeypatch.setattr(Installer, "inspect", lambda _self, path: ("read", path))
     read, errors = [], []
     value.inspect_install_file("/tmp/notes.rpm", read.append, errors.append)
     # A search started meanwhile replaces the read, whose result is then dropped.
-    worker, future = value.install_search
+    worker, pending = value.install_search
     value.search_apps("notes", (), pytest.fail, lambda: read.append("searched"), errors.append)
-    assert worker.cancel.is_cancelled() and future.cancelled()
-    value.search_executor.finish()
-    value.search_executor.finish()
+    assert worker.cancel.is_cancelled() and all(f.cancelled() for f in pending.values())
+    searches["native"].finish()
     value.inspect_install_file("/tmp/notes.rpm", read.append, errors.append)
-    value.search_executor.finish()
+    searches["native"].finish()
     assert read == ["searched", ("read", "/tmp/notes.rpm")] and not errors
     monkeypatch.setattr(
         Installer, "inspect", lambda *_args: (_ for _ in ()).throw(ManagementError("Unreadable"))
     )
     value.inspect_install_file("/tmp/notes.rpm", pytest.fail, errors.append)
-    value.search_executor.finish()
+    searches["native"].finish()
     assert errors == ["Unreadable"]
 
 
@@ -455,9 +549,13 @@ def test_a_search_finishing_on_its_thread_never_touches_a_newer_search(monkeypat
     # Like GLib.idle_add: callbacks run later on the GTK thread, never on the worker.
     queued = []
     value = InventoryService(lambda fn, *args: queued.append((fn, args)))
-    value.search_executor.shutdown()
-    value.search_executor = Executor()
-    monkeypatch.setattr(Installer, "search", lambda _self, _source, query: (query,))
+    searches = search_workers(value)
+
+    def partial_search(_self, _source, query, partial):
+        partial((query, "early"))
+        return (query,)
+
+    monkeypatch.setattr(Installer, "search", partial_search)
     found = []
 
     def search(query):
@@ -471,7 +569,7 @@ def test_a_search_finishing_on_its_thread_never_touches_a_newer_search(monkeypat
 
     search("one")
     first = value.install_search
-    worker = threading.Thread(target=value.search_executor.finish)
+    worker = threading.Thread(target=searches["native"].finish)
     worker.start()
     worker.join()
     assert value.install_search == first  # The search thread changed nothing.
@@ -481,11 +579,12 @@ def test_a_search_finishing_on_its_thread_never_touches_a_newer_search(monkeypat
         fn, args = queued.pop(0)
         fn(*args)
     assert value.install_search == second and found == []
-    value.search_executor.finish()
+    searches["native"].finish()
     while queued:
         fn, args = queued.pop(0)
         fn(*args)
-    assert found == [("rpm", ("two",), None), "done"] and value.install_search is None
+    assert found == [("rpm", ("two", "early"), None), ("rpm", ("two",), None), "done"]
+    assert value.install_search is None
     value.close()
 
 
@@ -498,11 +597,11 @@ def test_source_change_cancels_search_and_invalidates_catalogue_in_order(
     from housekeeper.repositories import RepositoryManager
 
     value, _provider = service
-    value.search_executor.shutdown()
-    value.search_executor = Executor()
+    searches = search_workers(value)
     calls, completed, errors = [], [], []
     monkeypatch.setattr(Installer, "search", lambda *_: calls.append("search"))
-    monkeypatch.setattr(install, "forget_remote_refs", lambda: calls.append("clear"))
+    monkeypatch.setattr(install, "forget_remote_refs", lambda: calls.append("clear flatpak"))
+    monkeypatch.setattr(install, "forget_native_apps", lambda: calls.append("clear native"))
 
     def change(_manager, source, enabled):
         calls.append((source, enabled))
@@ -510,16 +609,17 @@ def test_source_change_cancels_search_and_invalidates_catalogue_in_order(
             raise ManagementError("Authorization denied")
 
     monkeypatch.setattr(RepositoryManager, "set_enabled", change)
-    value.search_apps("old", ("flatpak",), pytest.fail, pytest.fail, pytest.fail)
-    worker, future = value.install_search
+    value.search_apps("old", ("flatpak", "rpm"), pytest.fail, pytest.fail, pytest.fail)
+    worker, pending = value.install_search
     value.change_software_source("source", False, completed.append, errors.append)
-    assert worker.cancel.is_cancelled() and future.cancelled()
+    assert worker.cancel.is_cancelled() and all(f.cancelled() for f in pending.values())
     assert value.busy and not value.scan(None, None, None)
     value.executor.finish()
     assert calls == [("source", False)] and not value.busy
-    value.search_executor.finish()  # Withdrawn search cannot refill the old catalogue.
-    value.search_executor.finish()
-    assert calls == [("source", False), "clear"]
+    for name in ("native", "flatpak"):
+        searches[name].finish()  # The withdrawn search cannot refill the old catalogue.
+        searches[name].finish()
+    assert calls == [("source", False), "clear native", "clear flatpak"]
     assert completed == ([None] if succeeds else [])
     assert errors == ([] if succeeds else ["Authorization denied"])
 

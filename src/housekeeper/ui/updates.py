@@ -1,4 +1,4 @@
-"""Updates navigation page; checks are initiated only by explicit user interaction."""
+"""Updates page and automatic checks on startup or page entry."""
 
 import time
 from dataclasses import replace
@@ -8,7 +8,13 @@ from gi.repository import Adw, GLib, GObject, Gtk
 from housekeeper.batch_updates import UPDATE_PROVIDERS, installation_key
 from housekeeper.i18n import _, ngettext
 from housekeeper.models import OperationCancelled, Outcome
-from housekeeper.ui.activity import ActivityFollower, ProgressBar, StatusSpinner, cancel_pill
+from housekeeper.ui.activity import (
+    ActivityFollower,
+    ProgressBar,
+    RequestTimeout,
+    StatusSpinner,
+    cancel_pill,
+)
 from housekeeper.ui.icons import icon_image
 from housekeeper.ui.update_confirmation import configure_update_confirmation, version_change
 from housekeeper.update_cache import UpdateCache, cache_expired
@@ -37,7 +43,8 @@ class UpdatesPage(Adw.NavigationPage):
         self.batch_current = None
         self.batch_total = 0
         self.visited = False
-        self.check_when_ready = False
+        # Wait for the initial inventory and its cached report, even off this page.
+        self.check_when_ready = window.settings.get_string("update-check-mode") == "on-startup"
         self.inventory_pending = False
         self.cache = UpdateCache()
         self.cache_loaded = False
@@ -61,6 +68,7 @@ class UpdatesPage(Adw.NavigationPage):
         )
         header.pack_start(toggle)
         toolbar.add_top_bar(header)
+        self.request_timeout = RequestTimeout(toolbar, window.settings, window._request_timed_out)
         content = Gtk.Box(
             orientation=Gtk.Orientation.VERTICAL,
             spacing=12,
@@ -130,15 +138,15 @@ class UpdatesPage(Adw.NavigationPage):
         self._set_empty(
             _("Check for Updates"), _("Available desktop app updates will appear here.")
         )
-        # Checking for or installing updates from this page puts a spinner in place of
-        # the status icon until it finishes.
+        # Only a running check replaces the status icon with a spinner.
         self.working_page = Adw.StatusPage()
         self.working_page.add_css_class("page-status")
         working_actions = Gtk.Box(
             orientation=Gtk.Orientation.VERTICAL, spacing=12, halign=Gtk.Align.CENTER
         )
         self.working_spinner = StatusSpinner(self.working_page, working_actions)
-        self.working_spinner.set_active(True)
+        # ActivityFollower stops listening offscreen and resyncs when the page returns.
+        self.connect("unmap", lambda _page: self.working_spinner.set_active(False))
         self.working_cancel = cancel_pill(window.cancel_operation)
         working_actions.append(self.working_cancel)
         self.working_page.set_child(working_actions)
@@ -192,20 +200,31 @@ class UpdatesPage(Adw.NavigationPage):
             if self.window.settings.get_boolean("update-source-" + source)
         )
 
-    def _check_policy_changed(self, *_args):
-        manual = self.window.settings.get_string("update-check-mode") == "manual"
-        if manual:
+    def _check_policy_changed(self, _settings=None, key=None):
+        mode = self.window.settings.get_string("update-check-mode")
+        if key == "update-check-mode":
+            # A request waiting for inventory belongs to the previous mode.
             self.check_when_ready = False
         weekly = self.window.settings.get_string("update-check-interval") == "weekly"
-        self.last_checked.set_tooltip_text(
-            _("Updates are checked manually.")
-            if manual
-            else _("Checks refresh on entry after 7 days.")
-            if weekly
-            else _("Checks refresh on entry after 24 hours.")
-        )
+        if mode == "manual":
+            tooltip = _("Updates are checked manually.")
+        elif mode == "on-startup":
+            tooltip = (
+                _("Checks run when Housekeeper opens, at most once every 7 days.")
+                if weekly
+                else _("Checks run when Housekeeper opens, at most once every 24 hours.")
+            )
+        else:
+            tooltip = (
+                _("Checks refresh on entry after 7 days.")
+                if weekly
+                else _("Checks refresh on entry after 24 hours.")
+            )
+        self.last_checked.set_tooltip_text(tooltip)
 
     def _sources_changed(self, *_args):
+        if not self.executing:
+            self.request_timeout.clear()
         self.source_revision += 1
         self.cache.clear()
         self.cache_loaded = True
@@ -233,14 +252,14 @@ class UpdatesPage(Adw.NavigationPage):
             text,
         )
         if self.checking:
-            self.window.service.cancel()
+            self.window.cancel_operation()
 
     def enter(self):
-        if (
-            self.checking
-            or self.window.settings.get_string("update-check-mode") == "manual"
-            or not self.enabled_providers()
-        ):
+        if self.window.settings.get_string("update-check-mode") == "on-entry":
+            self._check_if_due()
+
+    def _check_if_due(self):
+        if self.checking or not self.enabled_providers():
             self.check_when_ready = False
             return
         ttl = (
@@ -255,7 +274,7 @@ class UpdatesPage(Adw.NavigationPage):
                 self.check_when_ready = True
                 return
             # check() clears the request once it owns the operation; leaving it set when
-            # another operation holds the service keeps the entry from being dropped.
+            # another operation holds the service keeps the request from being dropped.
             self.check()
             return
         self.check_when_ready = False
@@ -302,10 +321,11 @@ class UpdatesPage(Adw.NavigationPage):
             )
         self.updated_keys.clear()
         if self.check_when_ready:
-            if self.window.section == "updates":
-                # Re-evaluate after loading the cache: a fresh saved result may
-                # satisfy the entry request without contacting a provider.
-                self.enter()
+            if (
+                self.window.settings.get_string("update-check-mode") == "on-startup"
+                or self.window.section == "updates"
+            ):
+                self._check_if_due()
             else:
                 self.check_when_ready = False
 
@@ -415,7 +435,9 @@ class UpdatesPage(Adw.NavigationPage):
         self.checking = True
         self.visited = True
         self._selection_changed()
-        window._start_task(_("Checking for Updates"), deferred_cancel=True)
+        window._start_task(
+            _("Checking for Updates"), deferred_cancel=True, request_timeout=self.request_timeout
+        )
         revision = self.source_revision
         window.service.check_updates(
             window._guard(window._progress),
@@ -425,17 +447,18 @@ class UpdatesPage(Adw.NavigationPage):
         )
 
     def checked(self, report, *, revision=None):
+        cancelled = report.cancelled or (self.checking and self.window.cancel_requested)
         self.checking = False
         if revision is not None and revision != self.source_revision:
             self.window._end_operation()
             self._selection_changed()
             return
-        if report.cancelled:
+        if cancelled:
             # A cancelled check is not a replacement snapshot, even if some
             # providers returned results before cancellation was acknowledged.
-            self.window._end_operation(Outcome.CANCELLED, _("Update Check Cancelled"))
-            self.window.toast(_("Update check cancelled."))
+            self._check_cancelled()
             return
+        self.request_timeout.clear()
         self.window._end_operation(
             Outcome.PARTIAL if report.errors else Outcome.SUCCESS,
             report_summary(report),
@@ -481,17 +504,28 @@ class UpdatesPage(Adw.NavigationPage):
         self._set_empty(empty_title)
         self.window.self_update.show_report(report)
 
+    def _check_cancelled(self):
+        timed_out = self.request_timeout.timed_out
+        self.window._end_operation(
+            Outcome.CANCELLED,
+            _("Update Check Cancelled"),
+            _("Request timed out.") if timed_out else "",
+        )
+        if not timed_out:
+            self.window.toast(_("Update check cancelled."))
+
     def failed(self, error, *, revision=None):
+        cancelled = isinstance(error, OperationCancelled) or (
+            self.checking and self.window.cancel_requested
+        )
         self.checking = False
         if revision is not None and revision != self.source_revision:
             self.window._end_operation()
             self._selection_changed()
             return
-        if isinstance(error, OperationCancelled):
-            self.window._end_operation(Outcome.CANCELLED, _("Update Check Cancelled"))
-            self._selection_changed()
+        if cancelled:
             # Withdrawn before a provider was contacted; previous results still stand.
-            self.window.toast(_("Update check cancelled."))
+            self._check_cancelled()
             return
         self.window._end_operation(Outcome.FAILED, _("Could Not Check Updates"), str(error))
         self._selection_changed()
@@ -558,17 +592,24 @@ class UpdatesPage(Adw.NavigationPage):
             # Items waiting their turn stay empty and faint until it comes.
             current = key == self.batch_current
             bar.set_opacity(1.0 if current else 0.5)
-            bar.show_fraction(self.batch[key] if current else 0.0)
+            bar.show_fraction(
+                self.batch[key] if current else 0.0, paused=self.request_timeout.timed_out
+            )
 
     def _item_progress(self, key, fraction):
-        if key not in self.batch:
+        if self.window.cancel_requested or self.request_timeout.timed_out or key not in self.batch:
             return
+        if key == self.batch_current and fraction == self.batch[key]:
+            return
+        self.request_timeout.reset()
         self.batch_current = key
         self.batch[key] = fraction
         self._show_batch()
         self._selection_changed()
 
     def _item_completed(self, keys):
+        if not self.window.cancel_requested and any(key in self.batch for key in keys):
+            self.request_timeout.reset()
         for key in keys:
             self.batch.pop(key, None)
         self.updates_completed(keys)
@@ -577,9 +618,12 @@ class UpdatesPage(Adw.NavigationPage):
         if activity is not None and self.executing:
             # An update batch shows on its rows; only a check takes over the page.
             self.cancel_button.set_sensitive(activity.cancellable)
+            if activity.timed_out:
+                self._show_batch()
             activity = None
-        self.working = activity is not None
-        if activity is not None:
+        self.working = activity is not None and not activity.timed_out
+        self.working_spinner.set_active(self.working)
+        if self.working:
             self.working_page.set_title(GLib.markup_escape_text(activity.title))
             self.working_page.set_description(GLib.markup_escape_text(activity.detail))
             self.working_cancel.set_sensitive(activity.cancellable)
@@ -630,7 +674,9 @@ class UpdatesPage(Adw.NavigationPage):
             self.batch_total = len(confirmed)
             self._show_batch()
             self._selection_changed()
-            self.window._start_task(_("Updating Applications"))
+            self.window._start_task(
+                _("Updating Applications"), request_timeout=self.request_timeout
+            )
             guard = self.window._guard
             self.window.service.execute_updates(
                 confirmed,
@@ -658,6 +704,11 @@ class UpdatesPage(Adw.NavigationPage):
             Outcome.CANCELLED: _("Updates Cancelled"),
             Outcome.FAILED: _("Updates Failed"),
         }
+        if self.request_timeout.timed_out and result.outcome == Outcome.CANCELLED:
+            self.window._end_operation(
+                result.outcome, titles[result.outcome], _("Request timed out.")
+            )
+            return
         self.window._end_operation(result.outcome, titles[result.outcome], result.message)
         text = result.message
         if result.completed:

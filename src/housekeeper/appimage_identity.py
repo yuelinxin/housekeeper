@@ -26,9 +26,11 @@ class AppImageIdentity:
     wm_class: str
 
 
-def _read_command(argv):
+def _read_command(argv, cancel=None):
     """Bound both output and elapsed time; never extract files onto the host."""
     with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+        # Only the private, read-only unsquashfs child can be stopped this way.
+        handler = cancel.connect(process.kill) if cancel is not None else None
         try:
             result = bytearray()
             deadline = time.monotonic() + TIMEOUT
@@ -48,11 +50,13 @@ def _read_command(argv):
                 raise ValueError("Cannot read AppImage metadata")
             return result.decode("utf-8")
         finally:
+            if handler:
+                cancel.disconnect(handler)
             if process.poll() is None:
                 process.kill()
 
 
-def read_appimage_identity(path):
+def read_appimage_identity(path, cancel=None):
     """Return one unambiguous embedded launcher, or None when unavailable.
 
     Only the filename and StartupWMClass are used. Embedded Exec, activation,
@@ -88,7 +92,7 @@ def read_appimage_identity(path):
             if stream.read(4) != b"hsqs":
                 return None
         command = [reader, "-processors", "1", "-offset", str(offset)]
-        listing = _read_command([*command, "-ll", "-max-depth", "1", str(path)])
+        listing = _read_command([*command, "-ll", "-max-depth", "1", str(path)], cancel)
         names = []
         for line in listing.splitlines():
             # Accept only a regular root desktop file, without symlink traversal.
@@ -98,7 +102,7 @@ def read_appimage_identity(path):
                     names.append(name)
         if len(names) != 1:
             return None
-        contents = _read_command([*command, "-cat", str(path), names[0]])
+        contents = _read_command([*command, "-cat", str(path), names[0]], cancel)
         keyfile = GLib.KeyFile()
         keyfile.load_from_data(contents, len(contents.encode()), GLib.KeyFileFlags.NONE)
         if keyfile.get_string("Desktop Entry", "Type") != "Application":

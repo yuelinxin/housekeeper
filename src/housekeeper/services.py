@@ -1,7 +1,7 @@
 """Inventory orchestration and serialized management operations."""
 
 import logging
-from concurrent.futures import CancelledError, ThreadPoolExecutor
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from pathlib import Path
 
 from housekeeper.discovery import application_roots, scan_entries
@@ -144,8 +144,14 @@ class InventoryService:
     def __init__(self, dispatch):
         self.dispatch = dispatch
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="housekeeper")
-        self.search_executor = ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="housekeeper-search"
+        # Keep each catalogue on one thread, without making other sources wait for it.
+        self.search_executors = {
+            name: ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"housekeeper-{name}")
+            for name in ("flatpak", "native", "snap")
+        }
+        # Slow image hosts must not hold up searches or package transactions.
+        self.screenshot_executor = ThreadPoolExecutor(
+            max_workers=2, thread_name_prefix="housekeeper-screenshots"
         )
         # Read-only process checks for an open confirmation; never queued behind a write.
         self.process_executor = ThreadPoolExecutor(
@@ -192,9 +198,9 @@ class InventoryService:
 
             return RpmProvider()
         if app.provider == "flatpak":
-            from housekeeper.providers.flatpak import FlatpakProvider
+            from housekeeper.transfers import FlatpakTransfers
 
-            return FlatpakProvider()
+            return FlatpakTransfers()
         if app.provider == "appimage":
             from housekeeper.providers.appimage import AppImageProvider
 
@@ -379,90 +385,160 @@ class InventoryService:
 
     def cancel_install_search(self):
         if self.install_search is not None:
-            worker, future = self.install_search
+            worker, pending = self.install_search
             self.install_search = None
             worker.request_cancel()
-            future.cancel()
+            for future in pending.values():
+                if future is not None:
+                    future.cancel()
 
     def search_apps(self, query, sources, found, finished, failed):
-        """Search each source in turn, reporting every source's results as they arrive.
-
-        `found(source, candidates, error)` runs once per source; a source that cannot be
-        searched reports its error without stopping the others. `finished()` follows the
-        last source, and `failed(message)` replaces both for a query no source accepts.
-        """
+        """Search independently. Each batch replaces that source's previous matches."""
         from housekeeper.installations import Installer, search_query
 
         self.cancel_install_search()
         if self.closed:
             return
+        try:
+            text = search_query(query)
+        except ManagementError as error:
+            failed(str(error))
+            return
+        sources = tuple(dict.fromkeys(sources))
+        if not sources:
+            finished()
+            return
+
         worker = Installer()
 
-        def current():
-            return self.install_search is not None and self.install_search[0] is worker
+        def partial(source, candidates):
+            # A batch may already be queued when the user changes the search text.
+            if self.install_search is None:
+                return
+            current, pending = self.install_search
+            if current is worker and source in pending:
+                found(source, candidates, None)
 
-        def report(source, candidates, error):
-            if not self.closed and current():
-                found(source, candidates, error)
+        def run(source):
+            return worker.search(source, text, lambda batch: self.dispatch(partial, source, batch))
 
-        def run():
-            text = search_query(query)
-            for source in sources:
-                try:
-                    candidates, error = worker.search(source, text), None
-                except OperationCancelled:
-                    raise
-                except Exception as exc:
-                    worker.check_cancelled()
-                    candidates, error = (), str(exc)
-                self.dispatch(report, source, candidates, error)
+        self._search_jobs(worker, sources, run, found, finished)
 
-        self._search_job(worker, run, lambda _result: finished(), failed)
+    def load_screenshot(self, url, cancel, completed):
+        from housekeeper.screenshots import load_screenshot
+
+        self._load_preview(self.screenshot_executor, load_screenshot, url, cancel, completed)
+
+    def load_package_size(self, candidate, cancel, completed):
+        from housekeeper.providers.install import package_installed_size
+
+        self._load_preview(
+            self.search_executors["native"], package_installed_size, candidate, cancel, completed
+        )
+
+    def load_appimage_size(self, path, cancel, completed):
+        from housekeeper.installations import file_fingerprint
+
+        def size(path, _cancel):
+            # Importing an AppImage keeps a copy of the original file.
+            _device, _inode, length, _mtime = file_fingerprint(path)
+            return length
+
+        self._load_preview(self.search_executors["native"], size, path, cancel, completed)
+
+    def _load_preview(self, executor, load, value, cancel, completed):
+        """Optional install details must never block installation or outlive the selection."""
+        if self.closed:
+            return
+
+        def read():
+            if not cancel.is_cancelled():
+                return load(value, cancel)
+            return None
+
+        def finish(result):
+            if self.closed or cancel.is_cancelled():
+                return
+            try:
+                preview = result.result()
+            except Exception:
+                preview = None
+            completed(preview)
+
+        future = executor.submit(read)
+        future.add_done_callback(lambda result: self.dispatch(finish, result))
 
     def inspect_install_file(self, path, completed, failed):
-        """Read a package or Flatpak file on the search worker; a new search cancels it."""
+        """Read a package or Flatpak file. A new search cancels the read."""
         from housekeeper.installations import Installer
 
         self.cancel_install_search()
         if self.closed:
             return
         worker = Installer()
-        self._search_job(worker, lambda: worker.inspect(path), completed, failed)
 
-    def _search_job(self, worker, run, completed, failed):
-        try:
-            future = self.search_executor.submit(run)
-        except Exception as error:
-            self.dispatch(failed, str(error))
-            return
-        self.install_search = (worker, future)
+        def report(_source, package, error):
+            if error is not None:
+                failed(error)
+            else:
+                completed(package)
 
-        def finish(result):
-            # Runs on the dispatch (GTK) thread, like every other access to
-            # install_search, so a newer search cannot be cleared by an older one.
-            if self.closed or self.install_search != (worker, future):
+        self._search_jobs(worker, ("file",), lambda _: worker.inspect(path), report)
+
+    def _search_jobs(self, worker, sources, run, report, finished=None):
+        pending = dict.fromkeys(sources)
+        job = (worker, pending)
+        self.install_search = job
+
+        def finish(source, result):
+            # Only the dispatch (GTK) thread changes the group of outstanding jobs.
+            if self.closed or self.install_search is not job:
                 return
-            # Release the finished worker and its results; a later cancellation must not
-            # act on this search, and the candidate list outlives the page otherwise.
-            self.install_search = None
+            del pending[source]
             try:
                 value = result.result()
             except (CancelledError, OperationCancelled):
-                return
-            except Exception as error:
-                failed(str(error))
-                return
-            completed(value)
+                pass
+            except Exception as exc:
+                report(source, (), str(exc))
+            else:
+                report(source, value, None)
+            if not pending and self.install_search is job:
+                self.install_search = None
+                if finished:
+                    finished()
 
-        future.add_done_callback(lambda result: self.dispatch(finish, result))
+        for source in sources:
+            executor = self.search_executors.get(source, self.search_executors["native"])
+            try:
+                pending[source] = executor.submit(run, source)
+            except RuntimeError as error:
+                pending[source] = Future()
+                pending[source].set_exception(error)
+        # A quick search can already be complete when its callback is registered.
+        for source, future in list(pending.items()):
+            future.add_done_callback(lambda result, s=source: self.dispatch(finish, s, result))
 
     def install(self, request, progress, completed):
         from housekeeper.installations import Installer
 
+        def report(*args):
+            self.dispatch(progress, *args)
+
+        def run(worker):
+            if request.source in {"flatpak", "web"} or (
+                request.source == "file"
+                and request.package.kind in {"flatpakref", "flatpak-bundle"}
+            ):
+                from housekeeper.transfers import run_transfer
+
+                return run_transfer(worker.cancel, Installer, "install", (request,), report)
+            return worker.install(request, report)
+
         self.cancel_install_search()
         self._submit(
             None,
-            lambda worker: worker.install(request, lambda *args: self.dispatch(progress, *args)),
+            run,
             completed,
             lambda error: completed(self._failure(error)),
             preserve_error=True,
@@ -507,12 +583,12 @@ class InventoryService:
                     else worker.set_enabled(source, enabled)
                 )
             finally:
-                # Catalogue access stays on its own single worker, after any cancelled
-                # search finishes, so no late search can repopulate the stale cache.
-                from housekeeper.providers.install import forget_remote_refs
+                # Queue each invalidation behind any cancelled search using that cache.
+                from housekeeper.providers.install import forget_native_apps, forget_remote_refs
 
                 try:
-                    self.search_executor.submit(forget_remote_refs)
+                    self.search_executors["flatpak"].submit(forget_remote_refs)
+                    self.search_executors["native"].submit(forget_native_apps)
                 except RuntimeError:
                     if not self.closed:
                         raise
@@ -607,18 +683,29 @@ class InventoryService:
 
         future.add_done_callback(done)
 
+    def cancel_remaining_updates(self):
+        """Stop a batch at a transaction boundary without cancelling the current write."""
+        from housekeeper.batch_updates import UpdateBatch
+
+        worker = self.active_provider
+        if isinstance(worker, UpdateBatch):
+            worker.request_cancel(interrupt=False)
+
     def cancel(self):
         self.cancel_requested = True
-        if self.active_provider and hasattr(self.active_provider, "request_cancel"):
-            self.active_provider.request_cancel()
-        if self.pending is not None:
+        provider, pending = self.active_provider, self.pending
+        if hasattr(provider, "request_cancel"):
+            provider.request_cancel()
+        if pending is not None:
             # Still queued behind an inventory scan: withdraw it now rather than hold the
             # window until the scan releases the worker. A started operation is unaffected.
-            self.pending.cancel()
+            pending.cancel()
 
     def close(self):
         self.closed = True
         self.cancel_install_search()
-        self.search_executor.shutdown(wait=False, cancel_futures=True)
+        for executor in self.search_executors.values():
+            executor.shutdown(wait=False, cancel_futures=True)
+        self.screenshot_executor.shutdown(wait=False, cancel_futures=True)
         self.process_executor.shutdown(wait=False, cancel_futures=True)
         self.executor.shutdown(wait=False, cancel_futures=True)

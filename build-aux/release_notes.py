@@ -9,16 +9,18 @@ from pathlib import Path
 INSTALL = """\
 ## Installation
 
-- **Fedora 43, 44 and 45:** `sudo dnf copr enable yuelinxin/housekeeper` and
-  `sudo dnf install housekeeper`. The attached RPMs match the COPR packages.
-- **Ubuntu 24.04 / Debian 13:** download the `.deb` for your distribution and run
-  `sudo apt install ./housekeeper_{version}-1+<distribution>_all.deb`.
-- **Arch Linux:** after `sudo pacman -Syu`, run
+- On **Fedora 43, 44 and 45**, run `sudo dnf copr enable yuelinxin/housekeeper`
+  followed by `sudo dnf install housekeeper` to receive updates through DNF.
+- On **Ubuntu 24.04**, download the Ubuntu package and run
+  `sudo apt install ./housekeeper_{version}-1+ubuntu24.04_all.deb`.
+- On **Debian 13**, download the Debian package and run
+  `sudo apt install ./housekeeper_{version}-1+debian13_all.deb`.
+- On **Arch Linux**, after `sudo pacman -Syu`, run
   `sudo pacman -U ./housekeeper-{version}-1-any.pkg.tar.zst`, or build it with the
   attached `PKGBUILD` and `housekeeper-{version}-arch.tar.gz` using `makepkg -si`.
 
-Ubuntu, Debian and Arch packages do not add a repository; install a newer release the
-same way to update. Verify downloads with `sha256sum -c SHA256SUMS --ignore-missing`.
+Ubuntu, Debian and Arch packages do not add a repository. Install a newer release
+the same way to update. Verify downloads with `sha256sum -c SHA256SUMS --ignore-missing`.
 """
 
 

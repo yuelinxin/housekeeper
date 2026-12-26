@@ -6,37 +6,19 @@ import time
 from html.parser import HTMLParser
 from http.client import HTTPException
 from pathlib import Path
-from urllib.error import HTTPError
-from urllib.parse import quote, urljoin, urlunsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.parse import urljoin
+from urllib.request import build_opener
 
 from gi.repository import GLib
 
 from housekeeper.appearance import store_icon_image
 from housekeeper.models import ManagementError, OperationCancelled
-from housekeeper.web_identity import checked_http_url
+from housekeeper.web_fetch import NoRedirect, fetch
 
 PAGE_LIMIT = 512 * 1024
 ICON_LIMIT = 2 * 1024 * 1024
 FETCH_BUDGET = 8
 FALLBACK_ICON = "web-browser"
-
-
-def _http_url(value):
-    parsed, host = checked_http_url(value)
-    if ":" in host:
-        host = f"[{host}]"
-    if parsed.port is not None:
-        host += f":{parsed.port}"
-    return urlunsplit(
-        (
-            parsed.scheme,
-            host,
-            quote(parsed.path or "/", safe="/%:@!$&'()*+,;=-._~"),
-            quote(parsed.query, safe="%/?@:!$&'()*+,;=-._~"),
-            "",
-        )
-    )
 
 
 class _Icons(HTMLParser):
@@ -77,42 +59,6 @@ class _Icons(HTMLParser):
         )[:4]
 
 
-class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-def _fetch(opener, url, limit, check, *, page=False):
-    for _redirect in range(4):
-        url = _http_url(url)
-        timeout = min(2, check())
-        request = Request(url, headers={"User-Agent": "Housekeeper", "Accept-Encoding": "identity"})
-        try:
-            response = opener.open(request, timeout=timeout)
-        except HTTPError as error:
-            with error:
-                if error.code not in {301, 302, 303, 307, 308} or not error.headers.get("Location"):
-                    raise
-                url = urljoin(url, error.headers["Location"])
-            continue
-        with response:
-            if not page and int(response.headers.get("Content-Length", "0")) > limit:
-                raise ValueError("Website icon is too large")
-            chunks, total = [], 0
-            while total < limit + (not page):
-                check()
-                chunk = response.read1(min(64 * 1024, limit + (not page) - total))
-                if not chunk:
-                    break
-                chunks.append(chunk)
-                total += len(chunk)
-            check()
-            if total > limit:
-                raise ValueError("Website icon is too large")
-            return b"".join(chunks), url, response.headers.get_content_charset() or "utf-8"
-    raise ValueError("Too many website redirects")
-
-
 def website_icon(url, check_cancelled, created=None):
     """Prefer declared icons, then /favicon.ico; errors leave a usable generic icon."""
     deadline = time.monotonic() + FETCH_BUDGET
@@ -124,11 +70,11 @@ def website_icon(url, check_cancelled, created=None):
             raise TimeoutError("Website icon lookup timed out")
         return remaining
 
-    opener = build_opener(_NoRedirect())
+    opener = build_opener(NoRedirect())
     errors = (OSError, ValueError, HTTPException, GLib.Error, ManagementError)
     candidates = []
     try:
-        page, url, encoding = _fetch(opener, url, PAGE_LIMIT, check, page=True)
+        page, url, encoding = fetch(opener, url, PAGE_LIMIT, check, page=True)
         parser = _Icons(url)
         try:
             text = page.decode(encoding, errors="replace")
@@ -143,7 +89,7 @@ def website_icon(url, check_cancelled, created=None):
     candidates.append(urljoin(url, "/favicon.ico"))
     for candidate in dict.fromkeys(candidates):
         try:
-            contents, _url, _encoding = _fetch(opener, candidate, ICON_LIMIT, check)
+            contents, _url, _encoding = fetch(opener, candidate, ICON_LIMIT, check)
             with tempfile.TemporaryDirectory(prefix="housekeeper-website-icon-") as directory:
                 image = Path(directory) / "icon"
                 image.write_bytes(contents)

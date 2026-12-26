@@ -34,15 +34,31 @@ independent AppImages, Chrome and Chromium web apps, PWAsForFirefox, and Steam g
 - Customize desktop launcher icons and restore the originals; GNOME also supports matching icons in docks and task panels.
 - Preview RPM and Flatpak updates and removal where supported, preserving personal data by default.
 - Choose whether to keep or delete user data when uninstalling a Flatpak app.
-- Choose manual or on-entry update checks, daily or weekly, for RPM and Flatpak.
+- Check for RPM and Flatpak updates when Housekeeper opens (the default), when you open Updates, or manually. Automatic checks reuse results for a day or a week.
 - Update supported RPM installations of Housekeeper from the sidebar; it restarts into the new version. Other installations show update instructions.
 - Move eligible AppImages and verified Housekeeper website launchers to Trash; use external managers for other web apps and Steam games.
 
 ## Current support
 
 Housekeeper can install native packages through PackageKit and apps from configured
-Flatpak sources. AppStream catalogues provide app names, descriptions and icons;
-search falls back to package names or Flatpak IDs when catalogue matches are unavailable.
+Flatpak sources. AppStream catalogues provide app names, descriptions and icons.
+Install Apps shows matches as they arrive. You can open an app while other sources
+are still searching. Use the arrow on the Install button to see or change the source,
+even when only one is available. New sources appear without changing your selection.
+The details list shows the developer, version and estimated installed size for the
+selected source. The estimate covers the app itself and excludes shared runtimes,
+dependencies and user data.
+Click Install to install from the selected source.
+Search falls back to package names or Flatpak IDs when catalogue matches are unavailable.
+When a source publishes screenshots, open a result in Install Apps to browse them
+with the arrows or a swipe. Select a screenshot to see a larger view.
+
+Install Apps and Updates request cancellation after 30 seconds without new results
+or progress. This covers searches, installations, update checks and updates.
+Housekeeper preserves partial search results and lets you retry from the timeout
+banner. If the package manager cannot stop a write, Housekeeper lets it finish
+and skips the rest of the batch. Adjust the delay in Preferences → General → Network.
+
 Native installation requires a working PackageKit backend for the host distribution.
 Pacman installations remain external: ALPM installation can also upgrade unrelated
 system packages, which Housekeeper's single-app confirmation does not cover;
@@ -91,9 +107,9 @@ sudo dnf copr enable yuelinxin/housekeeper
 sudo dnf install housekeeper
 ```
 
-New releases are available through normal system updates. Update checks on the
-Updates page also look for a new Housekeeper package, which the sidebar then offers
-to install and restart into, or run `sudo dnf upgrade housekeeper`.
+New releases are available through normal system updates. Housekeeper includes
+itself when it checks for app updates. If a new version is available, use the
+sidebar to update and restart Housekeeper, or run `sudo dnf upgrade housekeeper`.
 To uninstall Housekeeper, run `sudo dnf remove housekeeper`.
 
 ## Install on Ubuntu or Debian
@@ -199,6 +215,8 @@ Run package-manager integration tests only in their disposable containers.
 Housekeeper has no telemetry, account, or background update service. Preferences
 and update results are stored locally. Package searches, installations, and update
 checks may contact configured repositories; Snap searches contact the Snap Store through snapd.
+Opening an app in Install Apps may fetch screenshots directly from HTTPS hosts
+listed by the selected software source. Housekeeper keeps these previews in memory.
 Adding a website launcher may fetch its page and icon directly, without browser cookies
 or a third-party icon service.
 System operations use the desktop's Polkit authentication dialog when required;

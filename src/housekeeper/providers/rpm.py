@@ -258,7 +258,7 @@ class RpmProvider:
             "org.freedesktop.PackageKit",
             "/org/freedesktop/PackageKit",
             "org.freedesktop.PackageKit",
-            None,
+            self.cancel if operation == "update" else None,
         )
         proxy.set_default_timeout(15000)
         roles = proxy.get_cached_property("Roles")
@@ -428,6 +428,23 @@ class RpmProvider:
         if self.cancel:
             self.cancel.cancel()
 
+    def _update_client(self):
+        """Make the initial PackageKit connection cancellable too."""
+        from gi.repository import Gio, GLib
+
+        self.cancel = Gio.Cancellable()
+        if self.cancel_requested:
+            raise OperationCancelled(_("The update operation was cancelled."))
+        try:
+            client, pk, _gio, glib = self._client("update")
+        except GLib.Error as error:
+            if self.cancel.is_cancelled():
+                raise OperationCancelled(_("The update operation was cancelled.")) from error
+            raise
+        if self.cancel.is_cancelled():
+            raise OperationCancelled(_("The update operation was cancelled."))
+        return client, pk, glib
+
     @staticmethod
     def _compare(left, right):
         import rpm
@@ -505,10 +522,7 @@ class RpmProvider:
     def discover_updates(self, apps: list[AppRecord], progress: Progress) -> set[str]:
         """Refresh and query PackageKit once for an entire desktop inventory."""
         self._discovered_updates = None
-        client, pk, gio, glib = self._client("update")
-        self.cancel = gio.Cancellable()
-        if self.cancel_requested:
-            raise OperationCancelled(_("The update check was cancelled."))
+        client, pk, glib = self._update_client()
 
         def report(p: Any, _kind: Any, _data: Any) -> None:
             self._update_progress(p, progress, _("Checking system package updates"))
@@ -535,11 +549,10 @@ class RpmProvider:
     def prepare_update(
         self, app, inventory, progress, *, refresh=True, use_discovery=False, allow_self=False
     ):
-        self._validate_app(app)
-        client, pk, gio, glib = self._client("update")
-        self.cancel = gio.Cancellable()
         if self.cancel_requested:
-            self.cancel.cancel()
+            raise OperationCancelled(_("The update check was cancelled."))
+        self._validate_app(app)
+        client, pk, glib = self._update_client()
         try:
             candidates = None
             if use_discovery:
@@ -715,10 +728,7 @@ class RpmProvider:
 
         Nothing is installed. Each update still rechecks, installs and verifies on its
         own; its transaction then reuses the packages fetched here."""
-        client, pk, gio, glib = self._client("update")
-        self.cancel = gio.Cancellable()
-        if self.cancel_requested:
-            raise OperationCancelled(_("The update operation was cancelled."))
+        client, pk, glib = self._update_client()
 
         def report(p, _kind, _data):
             self._update_progress(p, progress, _("Downloading system packages"))
@@ -739,14 +749,13 @@ class RpmProvider:
         self._check_update(result, pk)
 
     def execute_update(self, app, plan, progress, *, allow_self=False):
+        if self.cancel_requested:
+            raise OperationCancelled(_("The update operation was cancelled."))
         self._validate_app(app)
         check_binding(app, plan)
         if plan.app_key != app.key or plan.provider != "rpm":
             raise ManagementError(_("The update plan belongs to another application."))
-        client, pk, gio, _glib = self._client("update")
-        self.cancel = gio.Cancellable()
-        if self.cancel_requested:
-            self.cancel.cancel()
+        client, pk, _glib = self._update_client()
         check = self._prepare_update(
             app, [app], progress, client, pk, refresh=False, allow_self=allow_self
         )
@@ -768,6 +777,8 @@ class RpmProvider:
             self._update_progress(p, progress, _("Updating system packages"))
 
         result, error = None, ""
+        if self.cancel.is_cancelled():
+            raise OperationCancelled(_("The update operation was cancelled."))
         try:
             result = client.update_packages(
                 1 << int(pk.TransactionFlagEnum.ONLY_TRUSTED),

@@ -26,8 +26,10 @@ initialize = HousekeeperWindow.__init__
 complete = HousekeeperWindow._complete
 
 
-def measured_initialize(self, *args):
-    initialize(self, *args)
+def measured_initialize(self, application, settings):
+    # Measure inventory startup without contacting update providers.
+    settings.set_string("update-check-mode", "manual")
+    initialize(self, application, settings)
 
     def frame(widget, _clock):
         print(f"First frame: {time.perf_counter() - started:.3f}s")

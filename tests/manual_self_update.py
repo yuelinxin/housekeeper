@@ -6,7 +6,7 @@ result and restart are the real ones. The Updates page still checks your other a
 for real, and updating them from there is real. Settings stay in memory and update
 results go to a temporary cache, so nothing reaches your installed Housekeeper.
 
-Close any running Housekeeper first, then open Updates to run the check:
+Close any running Housekeeper first. The check runs when Housekeeper opens.
 
     /usr/bin/python3 tests/manual_self_update.py            # update succeeds, Housekeeper restarts
     /usr/bin/python3 tests/manual_self_update.py --partial  # update partly fails, then restarts

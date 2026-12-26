@@ -30,8 +30,9 @@ from housekeeper.services import InventoryService
 from housekeeper.sorting import sort_key
 from housekeeper.ui.activity import ActivityButton, ActivityProgress
 from housekeeper.ui.appearance import ICON_REFRESH_NOTICE, AppearanceGroup
+from housekeeper.ui.details import AppHeader, details_body
 from housekeeper.ui.disclosure import DetailsDisclosure, details_label
-from housekeeper.ui.icons import icon_image, set_icon
+from housekeeper.ui.icons import set_icon
 from housekeeper.ui.install import InstallPage
 from housekeeper.ui.self_update import SelfUpdateCard
 from housekeeper.ui.update_confirmation import configure_update_confirmation
@@ -181,6 +182,7 @@ class HousekeeperWindow(Adw.ApplicationWindow):
         self.operation_kind = "remove"
         self.operation_serial = 0
         self.operation_key = None
+        self.operation_timeout = None
         self.task_deferred_cancel = False
         self.confirm_dialog = None
         self.detail_app = None
@@ -647,12 +649,20 @@ class HousekeeperWindow(Adw.ApplicationWindow):
             self._replace(records)
             self.summary.set_label(_("Identifying installation sources"))
 
+    def _scan_finished(self):
+        self.spinner.stop()
+        self.spinner.set_visible(False)
+        self.last_scan_finished = time.monotonic()
+        # A queued request only starts once the inventory releases the worker.
+        if self.operation_timeout is not None and not self.cancel_requested:
+            self.operation_timeout.reset()
+
     def _complete(self, records, warnings, roots, installations):
         if self.closed:
             return
         # Refreshes run often and on their own, so only a failed one is kept as recent.
         self.activities.finish(self.scan_activity_id)
-        self.last_scan_finished = time.monotonic()
+        self._scan_finished()
         self.scan_cooldown = SCAN_COOLDOWN
         unchanged = self.initialized and self.records == records
         self.initialized = True
@@ -662,8 +672,6 @@ class HousekeeperWindow(Adw.ApplicationWindow):
             queue_icons = getattr(self.get_application(), "queue_icon_refresh", None)
             if queue_icons:
                 queue_icons()
-        self.spinner.stop()
-        self.spinner.set_visible(False)
         count = self.filtered.get_n_items()
         self.summary.set_label(ngettext("%d application", "%d applications", count) % count)
         self.warnings = warnings
@@ -693,10 +701,8 @@ class HousekeeperWindow(Adw.ApplicationWindow):
             self.scan_activity_id, Outcome.FAILED, _("Could Not Refresh App List"), str(error)
         )
         # A failed scan must not spend the cooldown a successful one earns.
-        self.last_scan_finished = time.monotonic()
+        self._scan_finished()
         self.scan_cooldown = FAILED_SCAN_COOLDOWN
-        self.spinner.stop()
-        self.spinner.set_visible(False)
         self.updates_page.check_when_ready = False
         self.updates_page.status.set_label(_("Inventory could not be refreshed. Try again."))
         self.summary.set_label(_("Inventory could not be refreshed"))
@@ -815,16 +821,8 @@ class HousekeeperWindow(Adw.ApplicationWindow):
         page = Adw.NavigationPage(title=app.name)
         toolbar = Adw.ToolbarView()
         toolbar.add_top_bar(Adw.HeaderBar())
-        body = Gtk.Box(
-            orientation=Gtk.Orientation.VERTICAL,
-            spacing=24,
-            margin_top=28,
-            margin_bottom=32,
-            margin_start=24,
-            margin_end=24,
-        )
-        clamp = Adw.Clamp(maximum_size=720, tightening_threshold=500, child=body)
-        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, child=clamp)
+        header = AppHeader(app.icon, app.name, f"{BADGES[app.source.value]} · {app.scope}")
+        scroll, body = details_body(header)
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.detail_notice = Adw.Banner(title="")
         outer.append(self.detail_notice)
@@ -832,12 +830,6 @@ class HousekeeperWindow(Adw.ApplicationWindow):
         scroll.set_vexpand(True)
         toolbar.set_content(outer)
         page.set_child(toolbar)
-        hero = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, halign=Gtk.Align.CENTER)
-        hero.append(icon_image(app.icon, 96))
-        title_row = Gtk.Box(spacing=8, halign=Gtk.Align.CENTER)
-        title = Gtk.Label(label=app.name, wrap=True, justify=Gtk.Justification.CENTER)
-        title.add_css_class("title-1")
-        title_row.append(title)
         self.update_badge = Gtk.Image(
             icon_name="housekeeper-software-update-available-symbolic",
             pixel_size=16,
@@ -847,56 +839,35 @@ class HousekeeperWindow(Adw.ApplicationWindow):
         )
         self.update_badge.add_css_class("update-badge")
         self.update_badge.update_property([Gtk.AccessibleProperty.LABEL], [_("Update Available")])
-        title_row.append(self.update_badge)
+        header.title_row.append(self.update_badge)
         self._refresh_update_badge()
-        hero.append(title_row)
-        subtitle = Gtk.Label(label=f"{BADGES[app.source.value]} · {app.scope}")
-        subtitle.add_css_class("dim-label")
-        hero.append(subtitle)
         action_titles = {
             Action.UNINSTALL: _("Uninstall"),
             Action.TRASH: _("Move to Trash"),
             Action.CHROME: _("Manage in App"),
             Action.STEAM: _("Manage in Steam"),
-            Action.INSTRUCTIONS: _("Show Management Instructions"),
-            Action.NONE: _("Show Management Instructions"),
+            Action.INSTRUCTIONS: _("Manage"),
+            Action.NONE: _("Manage"),
         }
-        actions = Gtk.FlowBox(
-            selection_mode=Gtk.SelectionMode.NONE,
-            min_children_per_line=1,
-            max_children_per_line=2,
-            row_spacing=8,
-            column_spacing=8,
-            halign=Gtk.Align.CENTER,
-            activate_on_single_click=False,
-        )
-        actions.add_css_class("detail-actions")
-        self.open_button = Gtk.Button(label=_("Open"), valign=Gtk.Align.CENTER)
-        self.open_button.add_css_class("pill")
+        self.open_button = header.add_button(_("Open"))
         self.open_button.add_css_class("suggested-action")
         self.open_button.connect("clicked", lambda _b: self.open_app(app))
-        actions.append(self.open_button)
-        self.manage_button = Gtk.Button(label=action_titles[app.action], valign=Gtk.Align.CENTER)
-        self.manage_button.add_css_class("pill")
+        self.manage_button = header.add_button(action_titles[app.action])
         if app.action in {Action.UNINSTALL, Action.TRASH}:
             self.manage_button.add_css_class("destructive-action")
+        elif app.action in {Action.INSTRUCTIONS, Action.NONE}:
+            self.manage_button.set_tooltip_text(_("Show Management Instructions"))
         self.manage_button.connect("clicked", lambda _b: self.manage(app))
-        actions.append(self.manage_button)
-        for button in (self.open_button, self.manage_button):
-            button.get_parent().set_focusable(False)
         self.manage_button.set_sensitive(not self.operation_active)
         self.open_button.set_sensitive(not self.operation_active and bool(app.entries))
-        hero.append(actions)
         # Removing, updating or re-iconing this app.
         self.detail_progress = ActivityProgress(
             self.activities,
             self.cancel_operation,
             lambda activity: activity.key == app.key,
             page,
-            width_request=280,
         )
-        hero.append(self.detail_progress)
-        body.append(hero)
+        header.add_progress(self.detail_progress)
         if app.status:
             status = Gtk.Label(label=app.status, wrap=True)
             status.add_css_class("dim-label")
@@ -1252,6 +1223,13 @@ class HousekeeperWindow(Adw.ApplicationWindow):
 
     def _end_operation(self, outcome=None, title="", detail=""):
         """Release the window; an outcome keeps the operation in recent activity."""
+        if self.operation_timeout is not None:
+            # A manager can complete an already committed write despite cancellation.
+            if outcome == Outcome.SUCCESS:
+                self.operation_timeout.clear()
+            else:
+                self.operation_timeout.stop()
+            self.operation_timeout = None
         self.activities.finish(self.activity_id, outcome, title, detail)
         self.activity_id = None
         self.operation_active = False
@@ -1421,12 +1399,17 @@ class HousekeeperWindow(Adw.ApplicationWindow):
         execute = self.service.execute_update if update else self.service.execute
         execute(app, plan, self._guard(self._progress), self._guard(self._operation_finished))
 
-    def _start_task(self, title, *, deferred_cancel=False, detail=None):
+    def _start_task(self, title, *, deferred_cancel=False, detail=None, request_timeout=None):
         """Name the running operation; its progress shows in Activity and on its page."""
         # Checks accept a cancellation request even if the current backend phase
         # must finish first; other work can be withdrawn while it waits for a scan.
         self.task_deferred_cancel = deferred_cancel
         queued = self.service.scanning
+        self.operation_timeout = request_timeout
+        if request_timeout is not None:
+            request_timeout.clear()
+            if not queued:
+                request_timeout.reset()
         if queued:
             detail = _("Waiting for the application inventory")
         elif detail is None:
@@ -1436,8 +1419,25 @@ class HousekeeperWindow(Adw.ApplicationWindow):
             title=title,
             detail=detail,
             fraction=None,
-            cancellable=(deferred_cancel or queued) and not self.cancel_requested,
+            cancellable=(
+                deferred_cancel
+                or queued
+                or self.operation_kind == "install"
+                or self.updates_page.executing
+            )
+            and not self.cancel_requested,
         )
+
+    def _request_timed_out(self):
+        activity = self.activities.get(self.activity_id)
+        if activity is None or self.cancel_requested:
+            return
+        self.activities.update(self.activity_id, timed_out=True)
+        if activity.cancellable:
+            self.cancel_operation()
+        elif self.updates_page.executing:
+            # Let an uninterruptible write finish, but don't start the next update.
+            self.service.cancel_remaining_updates()
 
     def cancel_operation(self):
         activity = self.activities.get(self.activity_id)
@@ -1448,20 +1448,41 @@ class HousekeeperWindow(Adw.ApplicationWindow):
             or not activity.cancellable
         ):
             return
+        self._request_cancel()
+
+    def _request_cancel(self):
         self.cancel_requested = True
+        if self.operation_timeout is not None:
+            self.operation_timeout.stop()
         self.activities.update(self.activity_id, detail=_("Cancelling…"), cancellable=False)
         self.service.cancel()
 
     def _progress(self, message, fraction, can_cancel):
+        if self.cancel_requested:
+            return  # Ignore progress already queued before the cancellation request.
+        if self.operation_timeout is not None:
+            if self.operation_timeout.timed_out:
+                if can_cancel:
+                    self._request_cancel()
+                return
+            self.operation_timeout.reset((message, fraction))
         summary = message.partition("\n")[0]
         self.activities.update(
             self.activity_id,
-            detail=_("Cancelling…") if self.cancel_requested else summary,
+            detail=summary,
             fraction=fraction,
-            cancellable=(self.task_deferred_cancel or can_cancel) and not self.cancel_requested,
+            cancellable=self.task_deferred_cancel or can_cancel,
         )
 
     def _operation_finished(self, result):
+        activity = self.activities.get(self.activity_id)
+        if activity and activity.timed_out and result.outcome == Outcome.CANCELLED:
+            # No changes were committed. Keep the cached updates and avoid starting
+            # an inventory spinner immediately after the timeout stopped the download.
+            self._end_operation(
+                Outcome.CANCELLED, _("Operation Cancelled"), _("Request timed out.")
+            )
+            return
         update = self.operation_kind == "update"
         # Record what this operation changed before releasing the page, so a scan that
         # finished mid-operation is reconciled against it rather than against nothing.
@@ -1480,7 +1501,6 @@ class HousekeeperWindow(Adw.ApplicationWindow):
             Outcome.CANCELLED: _("Operation Cancelled"),
             Outcome.FAILED: failed,
         }[result.outcome]
-        activity = self.activities.get(self.activity_id)
         subject = activity.subject if activity else ""
         self._end_operation(result.outcome, title, result.message)
         if self.operation_kind == "install" and result.outcome == Outcome.SUCCESS:
@@ -1580,7 +1600,7 @@ class HousekeeperWindow(Adw.ApplicationWindow):
         page.add(group)
         updates = Adw.PreferencesGroup(
             title=_("Update Checks"),
-            description=_("Checks run when you open Updates, never in the background."),
+            description=_("You can always check manually on the Updates page."),
         )
 
         def choice(key, title, choices):
@@ -1597,7 +1617,11 @@ class HousekeeperWindow(Adw.ApplicationWindow):
         mode = choice(
             "update-check-mode",
             _("Check for Updates"),
-            (("on-entry", _("When Opening Updates")), ("manual", _("Manually Only"))),
+            (
+                ("on-startup", _("On App Launch")),
+                ("on-entry", _("When Opening Updates")),
+                ("manual", _("Manually Only")),
+            ),
         )
         interval = choice(
             "update-check-interval",
@@ -1605,10 +1629,12 @@ class HousekeeperWindow(Adw.ApplicationWindow):
             (("daily", _("Every Day")), ("weekly", _("Every Week"))),
         )
         interval.set_subtitle(_("Reuse recent results until this interval has passed."))
-        interval.set_sensitive(mode.get_selected() == 0)
-        mode.connect(
-            "notify::selected", lambda row, _pspec: interval.set_sensitive(row.get_selected() == 0)
-        )
+
+        def sync_interval(*_args):
+            interval.set_sensitive(self.settings.get_string("update-check-mode") != "manual")
+
+        mode.connect("notify::selected", sync_interval)
+        sync_interval()
         page.add(updates)
         updating = Adw.PreferencesGroup(title=_("Updating Apps"))
         row = Adw.ComboRow(
@@ -1664,6 +1690,15 @@ class HousekeeperWindow(Adw.ApplicationWindow):
         self.settings.bind("install-trash-file", row, "active", Gio.SettingsBindFlags.DEFAULT)
         installing.add(row)
         page.add(installing)
+        network = Adw.PreferencesGroup(title=_("Network"))
+        timeout = Adw.SpinRow.new_with_range(1, 600, 1)
+        timeout.set_title(_("Request Timeout (seconds)"))
+        timeout.set_subtitle(
+            _("Cancel stalled searches, installations and updates when it is safe to stop.")
+        )
+        self.settings.bind("request-timeout", timeout, "value", Gio.SettingsBindFlags.DEFAULT)
+        network.add(timeout)
+        page.add(network)
         window.add(page)
         window.sources_page = SoftwareSourcesPage(self, window)
         window.add(window.sources_page)

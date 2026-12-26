@@ -53,12 +53,14 @@ from housekeeper.models import (
 )
 from housekeeper.platforms import native_package_source
 from housekeeper.repositories import FlatpakSourcePlan, SoftwareSource, SourceGroup
+from housekeeper.screenshots import Screenshot
 from housekeeper.services import InventoryService
 from housekeeper.storage import StorageUsage
 from housekeeper.updates import assign_update_action
 
 Gio.resources_register(Gio.Resource.load(str(BUILD / "data/housekeeper.gresource")))
 from housekeeper.app_icons import _settings as desktop_settings
+from housekeeper.ui.details import AppHeader
 from housekeeper.ui.disclosure import DetailsDisclosure
 from housekeeper.ui.install import InstallDetailsPage
 from housekeeper.ui.update_confirmation import configure_update_confirmation
@@ -126,6 +128,13 @@ def fake_storage(self, app, completed):
 
 
 InventoryService.measure_storage = fake_storage
+
+
+def fake_package_size(self, candidate, cancel, completed):
+    GLib.idle_add(lambda: (completed(125000000), False)[1])
+
+
+InventoryService.load_package_size = fake_package_size
 failed = []
 
 
@@ -204,7 +213,15 @@ def activate(app):
         Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
     )
     check_ui_icons()
+    startup_checks = []
+
+    def check_at_startup(_progress, done, _failed, *, providers):
+        assert window.initialized and window.records
+        startup_checks.append(providers)
+        done(UpdateReport(()))
+
     window = HousekeeperWindow(app, Gio.Settings.new(APP_ID))
+    window.service.check_updates = check_at_startup
     window.toast = lambda _text: None
     window.present()
     steps = []
@@ -214,6 +231,115 @@ def activate(app):
 
     def running():
         return window.activities.get(window.activity_id)
+
+    def check_request_timeout(page, report, *, can_cancel=True):
+        # Fire the actual callback without making the test wait 30 seconds.
+        banner = page.request_timeout.banner
+        with (
+            patch.object(GLib, "timeout_add", return_value=0) as schedule,
+            patch.object(window.service, "cancel") as cancel,
+        ):
+            report()
+            report()  # A repeated status cannot postpone the deadline.
+            assert schedule.call_count == 1
+            delay, expire = schedule.call_args.args
+            assert delay == 30_000 and not banner.get_revealed()
+            assert expire() == GLib.SOURCE_REMOVE
+            assert banner.get_revealed() and banner.get_title() == "Request timed out."
+            assert banner.has_css_class("request-timeout")
+            assert (
+                running().timed_out
+                and window.activity_button.get_child() is window.activity_button.icon
+            )
+            report()
+            assert schedule.call_count == 1 and not page.request_timeout.timer
+            assert cancel.call_count == int(can_cancel)
+            assert window.cancel_requested == can_cancel
+
+    def check_header_layout(*actions):
+        header = actions[0].get_ancestor(AppHeader)
+        icon = header.icon.compute_bounds(header)[1]
+        center = icon.get_y() + icon.get_height() / 2
+        right = icon.get_x() + icon.get_width()
+        for widget in (header.info, *actions):
+            bounds = widget.compute_bounds(header)[1]
+            assert bounds.get_x() >= right
+            assert abs(bounds.get_y() + bounds.get_height() / 2 - center) <= 1
+            right = bounds.get_x() + bounds.get_width()
+        assert abs(right - header.get_width()) <= 1
+        assert header.compute_bounds(window)[1].get_x() + right <= window.get_width()
+
+    def check_progress_layout(progress):
+        header = progress.get_ancestor(AppHeader)
+        icon = header.icon.compute_bounds(header)[1]
+        for widget in (progress.bar, progress.cancel):
+            bounds = widget.compute_bounds(header)[1]
+            assert bounds.get_x() >= icon.get_x() + icon.get_width()
+            assert abs(bounds.get_x() + bounds.get_width() - header.get_width()) <= 1
+
+    def install_sources(details):
+        button = details.install_button
+        assert isinstance(button, Adw.SplitButton) and button.has_css_class("pill")
+        assert button.is_sensitive() and button.get_popover() is not None
+        menu = button.get_menu_model().get_item_link(0, Gio.MENU_LINK_SECTION)
+        return [
+            menu.get_item_attribute_value(i, Gio.MENU_ATTRIBUTE_LABEL, None).get_string()
+            for i in range(menu.get_n_items())
+        ]
+
+    def select_install_source(details, index):
+        button = details.install_button
+        menu = button.get_menu_model().get_item_link(0, Gio.MENU_LINK_SECTION)
+        action = menu.get_item_attribute_value(index, Gio.MENU_ATTRIBUTE_ACTION, None)
+        target = menu.get_item_attribute_value(index, Gio.MENU_ATTRIBUTE_TARGET, None)
+        with patch.object(window.service, "install") as install:
+            assert button.activate_action(action.get_string(), target)
+            install.assert_not_called()
+        assert details.source_action.get_state() == target
+
+    def click_install(details):
+        # Click the primary button so GTK also activates the split button's action.
+        details.install_button.get_first_child().emit("clicked")
+
+    def check_install_progress_layout(details):
+        progress = details.progress
+        assert progress.cancel.get_visible() and not details.summary.get_visible()
+        check_header_layout(progress.cancel)
+        header = progress.get_ancestor(AppHeader)
+        info = header.info.compute_bounds(header)[1]
+        bar = progress.bar.compute_bounds(header)[1]
+        assert bar.get_x() == info.get_x() and bar.get_width() == info.get_width()
+        assert bar.get_y() + bar.get_height() <= info.get_y() + info.get_height()
+        assert progress.label.get_layout().get_line_count() <= 2
+
+    def check_startup_policy():
+        page = window.updates_page
+        assert window.settings.get_string("update-check-mode") == "on-startup"
+        assert window.section == "apps"
+        assert window.navigation.get_visible_page() is window.overview_page
+        assert startup_checks == [("rpm", "flatpak")]
+        assert page.checked_at and not page.check_when_ready
+        # A new window reuses even an empty report until its interval expires.
+        restored = UpdatesPage(window)
+        restored.inventory_ready()
+        assert restored.checked_at == page.checked_at and not restored.check_when_ready
+        with patch("housekeeper.ui.updates.time.time", return_value=page.checked_at + 86400):
+            page.inventory_ready()
+            page.enter()
+            window.settings.set_string("update-check-interval", "weekly")
+            UpdatesPage(window).inventory_ready()
+            assert len(startup_checks) == 1
+            window.settings.reset("update-check-interval")
+            expired = UpdatesPage(window)
+            expired.inventory_ready()
+            assert len(startup_checks) == 2 and expired.checked_at == page.checked_at + 86400
+        # A mode change while waiting for the first scan drops the startup request.
+        pending = UpdatesPage(window)
+        pending.cache.clear()
+        window.settings.set_string("update-check-mode", "manual")
+        pending.inventory_ready()
+        assert not pending.check_when_ready and len(startup_checks) == 2
+        window.settings.reset("update-check-mode")
 
     def choose_install_icon(details, path):
         class IconChooser:
@@ -271,6 +397,22 @@ def activate(app):
             text, order, found, finished, failed = searches[-1]
             # Flatpak is preferred by default.
             assert text == "fire" and order == ["flatpak", window.native_source]
+            with patch.object(window.service, "cancel_install_search") as cancel:
+                timers.pop()()
+                cancel.assert_called_once()
+            assert page.request_timeout.banner.get_revealed()
+            assert (
+                not page.searching and not page.spinner.active and not page.progress.get_visible()
+            )
+            assert page.placeholder.get_title() == "Search Cancelled"
+            page.request_timeout.banner.emit("button-clicked")
+            assert not page.request_timeout.banner.get_revealed()
+            assert page.spinner.active
+            timers.pop()()
+            assert searches[-1][0] == text and len(searches) == 2
+            finished()  # A late response to the original request cannot end the retry.
+            assert page.searching
+            found, finished, failed = searches[-1][2:]
             for source in order:
                 found(source, (), None)
             finished()
@@ -283,7 +425,7 @@ def activate(app):
             with patch("housekeeper.providers.snap.SNAP_SOCKET", Path(cache_directory.name)):
                 page.search.set_text("firefx")
                 timers.pop()()
-                old_found = searches[-1][2]
+                old_found, old_finished = searches[-1][2:4]
                 page.search.set_text("firefox")
                 timers.pop()()
             _text, order, found, finished, _failed = searches[-1]
@@ -305,8 +447,13 @@ def activate(app):
                 app_id="org.mozilla.firefox",
                 summary="Browse the web",
                 origin="Flathub · System",
+                developer="Mozilla & contributors",
+                version="142.0",
+                installed_size=350000000,
             )
-            user = replace(system, context="/home/user/flatpak", origin="Flathub · User")
+            user = replace(
+                system, context="/home/user/flatpak", origin="Flathub · User", installed_size=None
+            )
             # Not the fixture inventory's installed "firefox" package.
             native = InstallCandidate(
                 window.native_source,
@@ -323,13 +470,42 @@ def activate(app):
                 window.native_source, "firefox-extra", "firefox-extra;1;x86_64;repo", "Extra"
             )
             old_found("flatpak", (system,), None)
+            old_finished()
             assert not page.results.get_visible()
-            found("flatpak", (system, user), None)
+            # The faster source is useful even before the preferred source replies.
+            found(window.native_source, (native, plain), None)
+            timers.pop()()
+            assert page.request_timeout.banner.get_revealed()
+            found("flatpak", (system,), None)
+            assert page.results.get_row_at_index(0).choice.options == (native,)
+            assert not page.progress.get_visible() and not page.spinner.active
+            with patch("housekeeper.providers.snap.SNAP_SOCKET", Path(cache_directory.name)):
+                page.request_timeout.banner.emit("button-clicked")
+                timers.pop()()
+            found, finished = searches[-1][2:4]
+            found(window.native_source, (native, plain), None)
             assert page.results.get_visible() and not page.placeholder.get_visible()
             assert page.progress.get_visible()
-            found(window.native_source, (native, plain), None)
+            first = page.results.get_row_at_index(0)
+            assert first.choice.options == (native,)
+            window.navigation.set_animate_transitions(False)
+            page.results.emit("row-activated", first)
+            details = window.navigation.get_visible_page()
+            repo = f"{window.sources[window.native_source][0]} · repo"
+            assert details.candidate == native and install_sources(details) == [repo]
+            found("flatpak", (system,), None)
+            assert not page.request_timeout.banner.get_revealed()
+            assert install_sources(details) == ["Flatpak · Flathub · System", repo]
+            assert details.candidate == native
             found("snap", (), "Snap is not available on this system.")
+            # A second remote replaces the first batch, keeping the same row and selection.
+            assert page.progress.get_visible()
+            found("flatpak", (system, user), None)
+            assert details.candidate == native and install_sources(details)[2] == repo
+            assert page.progress.get_visible() and first is page.results.get_row_at_index(0)
             finished()
+            window.navigation.pop()
+            window.navigation.set_animate_transitions(True)
             assert not page.progress.get_visible()
             assert page.notice.get_visible() and "Snap" in page.notice.get_label()
             # One row per app, whichever sources offer it; bare packages are collapsed.
@@ -351,41 +527,80 @@ def activate(app):
         details = window.navigation.get_visible_page()
         assert isinstance(details, InstallDetailsPage) and details.kind == "app"
         assert details.heading.get_label() == "Firefox"
-        assert isinstance(details.source_row, Adw.ComboRow)
-        labels = details.source_row.get_model()
-        assert [labels.get_string(i) for i in range(labels.get_n_items())] == [
+        assert install_sources(details) == [
             "Flatpak · Flathub · System",
             "Flatpak · Flathub · User",
             f"{window.sources[window.native_source][0]} · repo",
         ]
         assert details.candidate == install_fixture["system"]
-        details.source_row.set_selected(2)
+        assert details.developer_row.get_title() == "Developer"
+        assert details.developer_row.get_subtitle() == "Mozilla &amp; contributors"
+        assert details.version_row.get_subtitle() == "142.0"
+        assert details.size_row.get_title() == "Estimated Installed Size"
+        assert details.size_row.get_subtitle() == GLib.format_size(350000000)
+        with patch.object(window.service, "load_package_size") as lookup:
+            select_install_source(details, 2)
+            candidate, cancel, done = lookup.call_args.args
+            assert candidate == install_fixture["native"]
+            assert details.size_row.get_subtitle() == "Calculating…"
+            select_install_source(details, 1)
+            assert cancel.is_cancelled() and details.size_row.get_subtitle() == "Unknown"
+            select_install_source(details, 0)
+            done(999)
+            assert details.size_row.get_subtitle() == GLib.format_size(350000000)
+        select_install_source(details, 2)
         assert details.candidate == install_fixture["native"]
-        assert details.details_row.get_subtitle() == "firefox-esr 1 · x86_64"
+        assert not details.developer_row.get_visible()
+        assert details.version_row.get_subtitle() == "1"
+        assert details.details_row.get_subtitle() == "firefox-esr · x86_64"
         if window.native_source == "pacman":
-            assert not details.install_button.get_sensitive()
+            assert not details.install_action.get_enabled()
             assert "sudo pacman -Syu PACKAGE" in details.group.get_description()
             with patch.object(window.service, "install") as install:
-                details.install_button.emit("clicked")
+                click_install(details)
                 install.assert_not_called()
             assert not window.operation_active
-            details.source_row.set_selected(0)
-            assert details.install_button.get_sensitive()
+            select_install_source(details, 0)
+            assert details.install_action.get_enabled()
         assert details.install_button.get_label() == "Install"
         install_fixture["selected"] = details.candidate
         install_fixture["details"] = details
 
     def start_install_details():
         details = install_fixture["details"]
+        expected_size = 350000000 if window.native_source == "pacman" else 125000000
+        assert details.size_row.get_subtitle() == GLib.format_size(expected_size)
+        check_header_layout(details.install_button)
+        assert details.summary.get_visible() and not details.progress.cancel.get_visible()
+        install_fixture["header_height"] = details.heading.get_ancestor(AppHeader).get_height()
         capture(window, "install-details.png")
         installer = patch.object(window.service, "install")
         install = installer.start()
         install_fixture["installer"] = installer
         windows = list(Gtk.Window.get_toplevels())
-        details.install_button.emit("clicked")
+        click_install(details)
         request = install.call_args.args[0]
         assert request.candidate == install_fixture["selected"]
         assert window.operation_active and window.operation_kind == "install"
+        assert details.progress.cancel.get_sensitive()  # Even before the first progress callback.
+        progress, done = install.call_args.args[1:]
+        check_request_timeout(details, lambda: progress("Downloading packages", None, True))
+        assert not details.progress.bar.tick and not details.progress.cancel.get_sensitive()
+        with (
+            patch.object(window, "refresh") as refresh,
+            patch.object(window, "announce") as announce,
+            patch.object(window.updates_page, "invalidate") as invalidate,
+        ):
+            done(OperationResult(Outcome.CANCELLED, "Cancelled"))
+            announce.assert_not_called()
+            refresh.assert_not_called()
+            invalidate.assert_not_called()
+        assert window.activities.recent[0].detail == "Request timed out."
+        assert details.request_timeout.timed_out and details.install_button.get_visible()
+        click_install(details)
+        assert not details.request_timeout.timed_out
+        progress("Stale response", 0.75, True)
+        assert running().fraction is None
         # Progress replaces the Install button inline; nothing covers the window.
         install.call_args.args[1]("Downloading packages\nfirefox-esr-1.x86_64", 0.4, True)
         assert details.progress.get_visible() and not details.install_button.get_visible()
@@ -394,11 +609,27 @@ def activate(app):
         assert details.progress.bar.get_fraction() == 0.4
         assert details.progress.cancel.get_sensitive()
         assert list(Gtk.Window.get_toplevels()) == windows
+        install.call_args.args[1]("Downloading packages\nfirefox-esr-1.x86_64", 0.41, True)
+        assert not details.request_timeout.banner.get_revealed()
+        install.call_args.args[1]("Downloading: 23.2 MB/159.7 MB (11.6 MB/s)", 0.21, True)
         install_fixture["install"] = install
+        window.set_default_size(360, 640)
+
+    def capture_install_progress():
+        assert window.split.get_collapsed()
+        check_install_progress_layout(install_fixture["details"])
+        capture(window, "install-progress.png")
+        # Let the wide layout settle before the completion callback changes pages.
+        window.set_default_size(1040, 720)
 
     def check_install_details():
         page, details = window.install_page, install_fixture["details"]
-        capture(window, "install-progress.png")
+        check_install_progress_layout(details)
+        assert (
+            details.heading.get_ancestor(AppHeader).get_height() == install_fixture["header_height"]
+        )
+        assert not details.progress.label.get_layout().is_ellipsized()
+        capture(window, "install-progress-wide.png")
         install = install_fixture.pop("install")
         with (
             patch.object(window, "message") as message,
@@ -412,7 +643,9 @@ def activate(app):
             refresh.assert_called_once()
         install_fixture.pop("installer").stop()
         assert not window.operation_active
+        assert not details.request_timeout.timer
         assert details.install_button.get_visible() and not details.progress.get_visible()
+        assert details.summary.get_visible() and not details.progress.cancel.get_visible()
         # A successful installation returns to a fresh search.
         assert window.navigation.get_visible_page() is page
         assert not page.search.get_text() and page.placeholder_file.get_visible()
@@ -430,17 +663,36 @@ def activate(app):
             window.settings.set_string("install-source-preference", "native")
             timers.pop()()
             assert searches[-1][1][:2] == [window.native_source, "flatpak"]
+            found, finished = searches[-1][2:4]
+            notes = InstallCandidate("flatpak", "org.example.Notes", "notes", title="Notes")
+            found("flatpak", (notes,), None)
+            assert page.progress.get_visible()
+            page.interrupt_search()
+            found("flatpak", (), None)
+            finished()
+            assert not page.progress.get_visible()
+            assert page.results.get_row_at_index(0).choice.best == notes
             window.settings.reset("install-source-preference")
             page.search.set_text("")
         snap = InstallCandidate(
-            "snap", "notes", "notes", "Notes", title="Notes", origin="Snap Store"
+            "snap",
+            "notes",
+            "notes",
+            "Notes",
+            title="Notes",
+            origin="Snap Store",
+            publisher="Notes Studio",
         )
         details = page.open_choice(AppChoice((snap,)))
-        assert isinstance(details.source_row, Adw.ActionRow)
-        assert details.source_row.get_subtitle() == "Snap Store"
+        assert install_sources(details) == ["Snap Store"]
+        assert details.developer_row.get_title() == "Publisher"
+        assert details.developer_row.get_subtitle() == "Notes Studio"
+        assert not details.version_row.get_visible()
+        assert details.size_row.get_subtitle() == "Unknown"
+        select_install_source(details, 0)
         assert details.install_button.get_label() == "Open in Snap Store"
         with patch("housekeeper.ui.install.Gtk.UriLauncher.new") as launcher:
-            details.install_button.emit("clicked")
+            click_install(details)
             launcher.assert_called_once_with("snap://notes")
         assert not window.operation_active
         window.navigation.pop()
@@ -545,35 +797,115 @@ def activate(app):
         window.navigation.set_animate_transitions(False)
         page.results.emit("row-activated", row)
         details = window.navigation.get_visible_page()
-        labels = details.source_row.get_model()
-        assert [labels.get_string(i) for i in range(labels.get_n_items())] == [
+        assert install_sources(details) == [
             f"{window.sources['rpm'][0]} · updates (Installed)",
             "Flatpak · Flathub · System",
         ]
         button = details.install_button
-        assert button.get_label() == "View Details" and button.get_sensitive()
+        assert button.get_label() == "View Details" and details.install_action.get_enabled()
+        assert details.version_row.get_subtitle() == "1.0"  # From the installed app.
+        assert details.size_row.get_subtitle() == GLib.format_size(3 * 1024 * 1024)
         assert not button.has_css_class("suggested-action")
         # An installed copy opens its app page over the install page, which back returns to.
         with patch.object(window.service, "install") as install:
-            button.emit("clicked")
+            click_install(details)
             install.assert_not_called()
         assert window.detail_app.name == "Firefox"
         assert window.navigation.get_visible_page() is not details
         window.navigation.pop()
         assert window.navigation.get_visible_page() is details and window.detail_app is None
-        details.source_row.set_selected(1)
+        select_install_source(details, 1)
         assert button.get_label() == "Install" and button.has_css_class("suggested-action")
+        assert details.developer_row.get_visible() and details.version_row.get_subtitle() == "142.0"
+        assert details.size_row.get_subtitle() == GLib.format_size(350000000)
         window.navigation.pop()
         page.open_choice(tool_row.choice)
         details = window.navigation.get_visible_page()
         assert details.install_button.get_label() == "Installed"
-        assert not details.install_button.get_sensitive()
+        assert not details.install_action.get_enabled()
+        assert install_sources(details) == [f"{window.sources['rpm'][0]} (Installed)"]
+        details.update_sources(AppChoice((tool, flatpak)))
+        select_install_source(details, 1)
+        assert details.candidate == flatpak and details.install_action.get_enabled()
         window.navigation.pop()
         window.navigation.set_animate_transitions(True)
 
     def check_install_installed_capture():
         capture(window, "install-installed.png")
         window.install_page.search.set_text("")
+        gi.require_version("GdkPixbuf", "2.0")
+        from gi.repository import GdkPixbuf
+
+        def load(url, _cancel, done):
+            path = ROOT / "docs/screenshots" / url.rsplit("/", 1)[1]
+            done(GdkPixbuf.Pixbuf.new_from_file(str(path)) if path.is_file() else None)
+
+        loader = patch.object(window.service, "load_screenshot", side_effect=load)
+        install_fixture["screenshots"] = loader
+        loader.start()
+        shots = (
+            Screenshot("https://example.org/list-light.png", "List view"),
+            Screenshot("https://example.org/missing.png"),
+            Screenshot("https://example.org/grid-dark.png", "Grid view"),
+        )
+        app = InstallCandidate(
+            "flatpak",
+            APP_ID,
+            f"app/{APP_ID}/x86_64/stable",
+            title="Housekeeper",
+            icon=str(ROOT / "data/icons/hicolor/scalable/apps" / f"{APP_ID}.svg"),
+            summary="Manage installed applications",
+            origin="Flathub · System",
+            developer="Yuelin Xin",
+            version="1.0",
+            installed_size=5000000,
+            screenshots=shots,
+        )
+        single = replace(app, origin="Flathub · User", screenshots=shots[:1])
+        broken = replace(app, origin="Test", screenshots=shots[1:2])
+        empty = replace(app, origin="Other", screenshots=())
+        window.install_page.open_choice(AppChoice((app, single, broken, empty)))
+
+    def check_install_gallery():
+        details = window.navigation.get_visible_page()
+        gallery = details.gallery
+        assert gallery.get_visible() and not gallery.spinner.get_visible()
+        assert gallery.carousel.get_n_pages() == 2 and gallery.dots.get_visible()
+        assert not gallery.previous.get_visible() and gallery.next.get_visible()
+        assert gallery.get_width() == details.install_button.get_ancestor(AppHeader).get_width()
+        capture(window, "install-screenshots.png")
+        gallery.next.emit("clicked")
+
+    def enlarge_install_screenshot():
+        details = window.navigation.get_visible_page()
+        gallery = details.gallery
+        assert round(gallery.carousel.get_position()) == 1
+        assert gallery.previous.get_visible() and not gallery.next.get_visible()
+        page = gallery.carousel.get_nth_page(1)
+        assert page.get_child().get_alternative_text() == "Grid view"
+        page.emit("clicked")
+        assert gallery.viewer.get_root().get_modal()
+
+    def check_install_gallery_sources():
+        details = window.navigation.get_visible_page()
+        gallery = details.gallery
+        viewer = gallery.viewer
+        assert round(viewer.carousel.get_position()) == 1
+        viewer.get_root().close()
+        assert gallery.viewer is None and viewer.carousel.get_n_pages() == 0
+        select_install_source(details, 1)
+        assert gallery.carousel.get_n_pages() == 1 and not gallery.dots.get_visible()
+        assert not gallery.next.get_visible() and not gallery.previous.get_visible()
+        for index in (2, 3):
+            select_install_source(details, index)
+            assert not gallery.get_visible() and details.install_action.get_enabled()
+        select_install_source(details, 0)
+        assert gallery.carousel.get_n_pages() == 2
+        window.navigation.set_animate_transitions(False)
+        window.navigation.pop()
+        assert details.gallery is None and gallery.carousel.get_n_pages() == 0
+        window.navigation.set_animate_transitions(True)
+        install_fixture.pop("screenshots").stop()
         window._source_activated(window.sidebar, window.sidebar.get_row_at_index(0))
 
     def check_install_web():
@@ -681,9 +1013,19 @@ def activate(app):
             details.install_button.emit("clicked")
             assert install.call_args.args[0].value == "/tmp/Notes_x86_64.AppImage"
             assert install.call_args.args[0].icon == str(install_fixture["icon"])
+            install.call_args.args[1]("Copying the AppImage", None, True)
+            with patch.object(window.service, "cancel") as cancel:
+                details.progress.cancel.emit("clicked")
+                cancel.assert_called_once()
+                assert details.progress.label.get_label() == "Cancelling…"
+                assert not details.progress.cancel.get_sensitive()
             with patch.object(window, "message"), patch.object(window, "refresh"):
                 install.call_args.args[2](OperationResult(Outcome.CANCELLED, "Cancelled"))
         assert window.navigation.get_visible_page() is details
+        assert details.install_button.get_visible() and not details.progress.cancel.get_visible()
+        assert (
+            details.summary.get_visible() and details.summary.get_label() == "Notes_x86_64.AppImage"
+        )
         assert details.file == "/tmp/Notes_x86_64.AppImage"
         # Several pages open and close within this step; skip their transitions.
         window.navigation.set_animate_transitions(False)
@@ -755,15 +1097,24 @@ def activate(app):
             "notes",
             "notes",
             summary="Take notes",
-            version="2.0-1 · x86_64",
+            version="2.0-1",
+            arch="x86_64",
+            installed_size=23000000,
             fingerprint=(1,),
         )
         # The preference starts each package file with the switch on.
         window.settings.set_boolean("install-allow-unverified", True)
         with patch.object(window.service, "inspect_install_file") as inspect:
             page.open_file(path)
-            inspect.call_args.args[1](package)
-            row = window.navigation.get_visible_page().untrusted_row
+            icon = Gdk.MemoryTexture.new(
+                1, 1, Gdk.MemoryFormat.R8G8B8A8, GLib.Bytes.new(b"\x20\x70\xa0\xff"), 4
+            )
+            inspect.call_args.args[1](replace(package, icon=icon.save_to_png_bytes().get_data()))
+            details = window.navigation.get_visible_page()
+            # The compact header must keep the package's own icon.
+            details.icon_preview.set_pixel_size(48)
+            assert isinstance(details.icon_preview.get_paintable(), Gdk.Texture)
+            row = details.untrusted_row
             assert row.get_active()
         # The open page follows the preference, but its own switch is not saved.
         window.settings.set_boolean("install-allow-unverified", False)
@@ -779,6 +1130,12 @@ def activate(app):
             details = window.navigation.get_visible_page()
             inspect.call_args.args[1](package)
         assert details.heading.get_label() == "notes" and details.install_button.get_sensitive()
+        assert (
+            details.version_row.get_subtitle() == "2.0-1"
+            and not details.developer_row.get_visible()
+        )
+        assert details.details_row.get_subtitle() == "notes · x86_64"
+        assert details.size_row.get_subtitle() == GLib.format_size(23000000)
         assert details.warning.get_visible() and not details.untrusted_row.get_active()
         install_fixture["details"], install_fixture["package"] = details, package
         window.navigation.set_animate_transitions(True)
@@ -807,7 +1164,7 @@ def activate(app):
             "/tmp/org.example.Notes.flatpakref",
             "Notes",
             "org.example.Notes",
-            version="stable",
+            branch="stable",
             origin="dl.example.org",
             adds_remote="example",
             icon=b"not an image",
@@ -819,6 +1176,9 @@ def activate(app):
             details = window.navigation.get_visible_page()
             inspect.call_args.args[1](reference)
         assert isinstance(details.target_row, Adw.ComboRow)
+        assert not details.version_row.get_visible()
+        assert details.details_row.get_subtitle() == "org.example.Notes · stable"
+        assert details.size_row.get_subtitle() == "Unknown"
         details.target_row.set_selected(1)
         with patch.object(window.service, "install") as install:
             details.install_button.emit("clicked")
@@ -1165,7 +1525,8 @@ def activate(app):
             window.sidebar.emit("row-activated", package_row)
             assert window.filtered.get_n_items() == 1
             window.show_details(package_app)
-            assert window.manage_button.get_label() == "Show Management Instructions"
+            assert window.manage_button.get_label() == "Manage"
+            assert window.manage_button.get_tooltip_text() == "Show Management Instructions"
             assert window.open_button.get_label() == "Open"
             window.navigation.pop_to_tag("overview")
         window._replace(examples())
@@ -1258,6 +1619,7 @@ def activate(app):
 
     def check_details():
         assert window.detail_app.name == "Boxes"
+        check_header_layout(window.open_button, window.manage_button)
         assert window.software_size_row.get_subtitle() == GLib.format_size(123456789)
         assert window.open_button.get_label() == "Open"
         assert window.manage_button.get_label() == "Uninstall"
@@ -1286,7 +1648,7 @@ def activate(app):
             unverified, {"rpm": ProviderCapabilities(update_preview=True, update_execute=True)}
         )
         window.show_details(unverified, replace=True)
-        assert window.manage_button.get_label() == "Show Management Instructions"
+        assert window.manage_button.get_label() == "Manage"
         assert not window.manage_button.has_css_class("destructive-action")
         assert window.open_button.get_label() == "Open"
         with (
@@ -1312,7 +1674,7 @@ def activate(app):
             conflict, {"rpm": ProviderCapabilities(update_preview=True, update_execute=True)}
         )
         window.show_details(conflict, replace=True)
-        assert window.manage_button.get_label() == "Show Management Instructions"
+        assert window.manage_button.get_label() == "Manage"
         assert window.open_button.get_label() == "Open"
         with (
             patch.object(window.service, "prepare") as prepare,
@@ -1352,7 +1714,6 @@ def activate(app):
 
     def hover_details_light():
         for button in (window.open_button, window.manage_button):
-            button.get_parent().set_state_flags(Gtk.StateFlags.PRELIGHT, False)
             button.set_state_flags(Gtk.StateFlags.PRELIGHT, False)
 
     def scroll_storage():
@@ -1440,7 +1801,6 @@ def activate(app):
         capture(window, "details-hover-dark.png")
         for button in (window.open_button, window.manage_button):
             button.unset_state_flags(Gtk.StateFlags.PRELIGHT)
-            button.get_parent().unset_state_flags(Gtk.StateFlags.PRELIGHT)
             button.grab_focus()
             assert window.get_focus() is button
         Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_LIGHT)
@@ -1566,14 +1926,7 @@ def activate(app):
         window.show_details(window.records[0])
 
     def check_narrow_details():
-        update = window.open_button.compute_bounds(window)[1]
-        remove = window.manage_button.compute_bounds(window)[1]
-        assert update.get_x() >= 0 and update.get_x() + update.get_width() <= window.get_width()
-        assert remove.get_x() >= 0 and remove.get_x() + remove.get_width() <= window.get_width()
-        assert (
-            remove.get_y() >= update.get_y() + update.get_height()
-            or remove.get_x() >= update.get_x() + update.get_width()
-        ), "Action buttons must not overlap"
+        check_header_layout(window.open_button, window.manage_button)
         window.open_button.grab_focus()
         assert window.get_focus() is window.open_button
         capture(window, "details-narrow.png")
@@ -1700,6 +2053,7 @@ def activate(app):
         assert running().detail == "Cancelling…"
         window._progress("A late download callback", 0.6, True)
         assert not running().cancellable and running().detail == "Cancelling…"
+        assert running().fraction == 0.5
         window.cancel_operation()
         assert cancelled == [True]
         assert window.operation_active
@@ -1799,6 +2153,8 @@ def activate(app):
         assert page.empty.get_title() == "No Update Sources Enabled"
         page.check()
         page.enter()
+        settings.reset("update-check-mode")
+        UpdatesPage(window).inventory_ready()
         assert len(calls) == 3
         settings.set_boolean("update-source-flatpak", True)
         assert page.check_button.get_sensitive() and page.checked_at is None
@@ -1814,7 +2170,6 @@ def activate(app):
         assert not page.cache.path.exists()
         settings.set_boolean("update-source-rpm", True)
         settings.set_string("update-check-interval", "daily")
-        settings.set_string("update-check-mode", "on-entry")
 
         window.preferences()
         preferences = next(
@@ -1831,12 +2186,24 @@ def activate(app):
         rows = {
             widget.get_title(): widget
             for widget in descendants(preferences.get_visible_page())
-            if isinstance(widget, (Adw.ComboRow, Adw.SwitchRow))
+            if isinstance(widget, (Adw.ComboRow, Adw.SwitchRow, Adw.SpinRow))
         }
-        rows["Check for Updates"].set_selected(1)
+        timeout = rows["Request Timeout (seconds)"]
+        assert timeout.get_value() == 30
+        timeout.set_value(45)
+        assert settings.get_int("request-timeout") == 45
+        settings.reset("request-timeout")
+        assert timeout.get_value() == 30
+        mode = rows["Check for Updates"]
+        assert mode.get_selected() == 0 and rows["Check Interval"].get_sensitive()
+        mode.set_selected(1)
+        assert settings.get_string("update-check-mode") == "on-entry"
+        assert rows["Check Interval"].get_sensitive()
+        mode.set_selected(2)
         assert settings.get_string("update-check-mode") == "manual"
         assert not rows["Check Interval"].get_sensitive()
-        rows["Check for Updates"].set_selected(0)
+        mode.set_selected(0)
+        assert settings.get_string("update-check-mode") == "on-startup"
         assert rows["Check Interval"].get_sensitive()
         rows["Check Interval"].set_selected(1)
         assert Gio.Settings.new(APP_ID).get_string("update-check-interval") == "weekly"
@@ -1863,6 +2230,7 @@ def activate(app):
 
     def check_updates_page():
         close_messages()
+        window.settings.set_string("update-check-mode", "on-entry")
         window.set_default_size(1040, 720)
         Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_LIGHT)
         items = []
@@ -1952,10 +2320,25 @@ def activate(app):
             assert running().cancellable
             window._progress("A backend phase cannot stop immediately", 0.1, False)
             assert running().cancellable
-            window._progress("Checking synthetic updates", 0.2, True)
+            assert page.working_cancel.get_sensitive()
+            window._progress("Checking synthetic updates\nChecking metadata", 0.2, True)
+            assert not page.request_timeout.banner.get_revealed()
             assert page.working_page.get_description() == "Checking synthetic updates"
             assert page.working_cancel.get_sensitive()
-            page.working_cancel.emit("clicked")
+            if partial:
+                check_request_timeout(
+                    page,
+                    lambda: window._progress("Checking synthetic updates\nResolving", 0.2, False),
+                )
+                assert not page.working_spinner.active
+                assert page.stack.get_visible_child_name() == "list"
+                # Even a successful response queued before cancellation must be ignored.
+                pending[0](UpdateReport(partial))
+                assert page.request_timeout.timed_out
+            else:
+                page.working_cancel.emit("clicked")
+                assert not page.request_timeout.timed_out
+            assert not page.request_timeout.timer
             assert not window.operation_active and window.activity_id is None
             assert page.stack.get_visible_child_name() == "list"
             assert (
@@ -2302,11 +2685,31 @@ def activate(app):
         calls = []
         original = page.items
         checked_at = page.checked_at
+        # A timeout before the first change restores the selected app without a rescan.
+        with (
+            patch.object(window.service, "execute_updates") as execute,
+            patch.object(window, "refresh") as refresh,
+        ):
+            page.selected_button.emit("clicked")
+            window.confirm_dialog.response("update")
+            selected, progress, done = execute.call_args.args
+            assert selected == (original[0],)
+            first = selected[0].app.key
+            execute.call_args.kwargs["item_progress"](first, None)
+            assert page.bars[first].tick
+            check_request_timeout(page, lambda: progress("Downloading", None, True))
+            assert not page.bars[first].tick
+            done(OperationResult(Outcome.CANCELLED, "Cancelled"))
+            refresh.assert_not_called()
+            assert page.request_timeout.timed_out and page.selected() == selected
+            assert page.selected_button.get_sensitive()
         page.checks[1][1].set_active(True)
 
         def execute_updates(items, _progress, done, *, item_progress, item_completed, downloads):
             # The Preferences default: three package updates download at once.
             assert downloads == 3
+            assert window.operation_timeout is page.request_timeout and page.request_timeout.timer
+            banner = page.request_timeout.banner
             calls.append(items)
             first, second = (item.app.key for item in items[:2])
             # The batch shows on its rows; the list stays in place, not a spinner.
@@ -2315,14 +2718,36 @@ def activate(app):
             assert page.cancel_button.get_visible() and not page.all_button.get_visible()
             assert page.selection_label.get_label() == "Updating 1 of 3"
             item_progress(first, None)
+            _progress("Downloading (20%)", 0.0, True)
+            timer = page.request_timeout.timer
+            _progress("Downloading (45%)", 0.0, True)
+            assert page.request_timeout.timer != timer
             item_progress(first, 0.5)
+            timer = page.request_timeout.timer
+            _progress("Downloading (45%)", 0.0, True)
+            assert page.request_timeout.timer == timer and page.cancel_button.get_sensitive()
             assert page.bars[first].get_fraction() == 0.5
             assert page.bars[first].get_opacity() == 1 and page.bars[second].get_opacity() < 1
             # A finished item leaves the list at once, not when the batch ends.
             item_completed((first,))
+            assert not banner.get_revealed()
             assert first not in page.bars and window.updates_count.get_label() == "2"
             assert page.selection_label.get_label() == "Updating 2 of 3"
             item_progress(second, 0.25)
+            with patch.object(window.service, "cancel_remaining_updates") as remaining:
+                check_request_timeout(
+                    page, lambda: _progress("Installing", 0.5, False), can_cancel=False
+                )
+                remaining.assert_called_once()
+            with patch.object(window.service, "cancel") as cancel:
+                _progress("Finishing", 0.6, True)
+                _progress("Finishing", 0.7, True)
+                cancel.assert_called_once()
+            item_progress(second, 0.75)
+            _progress("Installing", 0.6, True)
+            assert banner.get_revealed() and not page.request_timeout.timer
+            assert page.bars[second].get_fraction() == 0.25
+            assert not page.cancel_button.get_sensitive()
             done(
                 OperationResult(
                     Outcome.PARTIAL,
@@ -2337,8 +2762,11 @@ def activate(app):
         with patch.object(window, "refresh"):
             page.all_button.emit("clicked")
             assert page.stack.get_visible_child_name() == "list"
+            assert not page.request_timeout.timer  # No timer while reviewing the confirmation.
             window.confirm_dialog.response("update")
         assert len(calls[0]) == 3 and not window.operation_active
+        assert window.operation_timeout is None and not page.request_timeout.timer
+        assert page.request_timeout.timed_out
         assert not any(bar.get_visible() for bar in page.bars.values())
         assert page.all_button.get_visible() and not page.cancel_button.get_visible()
         assert page.items == original[1:] and page.selected() == (original[1],)
@@ -2684,6 +3112,8 @@ def activate(app):
 
     def shrink_progress_message():
         progress = window.detail_progress
+        check_header_layout(window.open_button, window.manage_button)
+        check_progress_layout(progress)
         # A long message is ellipsized instead of widening the page.
         assert progress.get_width() == page_progress["width"]
         assert progress.label.get_label().startswith("Checking an application")
@@ -2944,12 +3374,14 @@ def activate(app):
 
     steps.extend(
         [
+            check_startup_policy,
             check_software_sources,
             finish_software_sources,
             check_install_opened,
             check_install_search,
             check_install_selected,
             start_install_details,
+            capture_install_progress,
             check_install_details,
             check_install_web,
             check_install_appimage,
@@ -2957,6 +3389,9 @@ def activate(app):
             check_install_file_requests,
             check_install_installed,
             check_install_installed_capture,
+            check_install_gallery,
+            enlarge_install_screenshot,
+            check_install_gallery_sources,
             check_scan_interactions,
             start_sorting,
             check_size_sorting,
@@ -3027,6 +3462,7 @@ def activate(app):
             check_install_search,
             check_install_selected,
             start_install_details,
+            capture_install_progress,
             check_install_details,
             check_install_web,
             check_install_appimage,
@@ -3034,6 +3470,9 @@ def activate(app):
             check_install_file_requests,
             check_install_installed,
             check_install_installed_capture,
+            check_install_gallery,
+            enlarge_install_screenshot,
+            check_install_gallery_sources,
             finish,
         ]
     if os.environ.get("HOUSEKEEPER_SMOKE_SOURCES_ONLY") == "1":

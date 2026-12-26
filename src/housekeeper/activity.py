@@ -24,6 +24,8 @@ class Activity:
     fraction: float | None = None
     # Whether a Cancel request would be accepted now.
     cancellable: bool = False
+    # A timed-out worker may still be finishing a non-interruptible phase.
+    timed_out: bool = False
     started: float = 0.0
     finished: float | None = None
     outcome: Outcome | None = None

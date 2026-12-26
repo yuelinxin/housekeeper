@@ -75,6 +75,20 @@ def discovery_key(app):
     return (app.provider, app.metadata.get("installation", "") if app.provider == "flatpak" else "")
 
 
+def _phase_progress(progress, overall, label=""):
+    """Report progress within a phase without advancing the overall bar."""
+
+    def report(message, fraction, can_cancel):
+        # Percentages restart for each phase, but changes still signal a live request.
+        if fraction is not None:
+            message = f"{message} ({fraction:.0%})"
+        if label:
+            message = f"{label}\n{message}" if message else label
+        progress(message, overall, can_cancel)
+
+    return report
+
+
 class UpdateBatch:
     """One service task; cancellation follows the current provider between transactions."""
 
@@ -85,16 +99,20 @@ class UpdateBatch:
         self.provider = None
         self.lock = Lock()
 
-    def request_cancel(self):
+    def request_cancel(self, *, interrupt=True):
         with self.lock:
             self.cancelled = True
-            if self.provider:
-                self.provider.request_cancel()
+            provider = self.provider
+        if interrupt and provider:
+            provider.request_cancel()
+
+    def _check_cancelled(self):
+        if self.cancelled:
+            raise OperationCancelled(_("The update operation was cancelled."))
 
     def _activate(self, app, provider=None):
         with self.lock:
-            if self.cancelled:
-                raise OperationCancelled(_("The update operation was cancelled."))
+            self._check_cancelled()
             self.provider = provider if provider is not None else self.factory(app)
             return self.provider
 
@@ -134,12 +152,7 @@ class UpdateBatch:
                 "total": total,
             }
 
-            def checking_progress(message, _fraction, can_cancel, index=index, label=label):
-                # Backend percentages restart for metadata, resolution and previews.
-                # Count completed installations instead of presenting those phases as
-                # the progress of the entire inventory (or switching to pulse mode).
-                progress(f"{label}\n{message}" if message else label, index / total, can_cancel)
-
+            checking_progress = _phase_progress(progress, index / total, label)
             try:
                 source = discovery_key(app)
                 if source in discovery_errors:
@@ -147,6 +160,7 @@ class UpdateBatch:
                 discovery = discoveries.get(source)
                 provider = self._activate(app, discovery[0] if discovery else None)
                 progress(label, index / total, True)
+                self._check_cancelled()
                 if discovery is None and hasattr(provider, "discover_updates"):
                     try:
                         candidates = provider.discover_updates(
@@ -246,9 +260,7 @@ class UpdateBatch:
             {"refresh": False, "use_discovery": True} if discovery else {"refresh": not refreshed}
         )
         return SelfUpdater(self.factory, self.inventory, installation).check(
-            lambda message, _fraction, can_cancel: progress(
-                f"{label}\n{message}" if message else label, (total - 1) / total, can_cancel
-            ),
+            _phase_progress(progress, (total - 1) / total, label),
             provider=provider,
             **kwargs,
         )
@@ -328,9 +340,7 @@ class UpdateBatch:
         for index, item in enumerate(items):
             app, original = item.app, item.plan
 
-            def preparing(message, _fraction, can_cancel, index=index):
-                # Recheck percentages restart per phase; they are not the update's.
-                progress(message, index / total, can_cancel)
+            preparing = _phase_progress(progress, index / total)
 
             def updating(message, fraction, can_cancel, index=index, key=app.key):
                 progress(message, (index + (fraction or 0)) / total, can_cancel)
@@ -355,21 +365,23 @@ class UpdateBatch:
                 )
                 if item_progress:
                     item_progress(app.key, None)
+                self._check_cancelled()
                 if all(verified.get(change_key(original, c)) == c for c in original.changes):
                     completed.extend(item.names)
                     finish()
                     continue
                 if downloads > 1 and app.provider == "rpm" and index not in downloaded:
                     self._download(provider, items, index, downloads, downloaded, preparing)
+                    self._check_cancelled()
                 kwargs = {"refresh": False} if app.provider == "rpm" else {}
                 check = provider.prepare_update(app, self.inventory, preparing, **kwargs)
+                self._check_cancelled()
                 if check.state != UpdateState.AVAILABLE or check.plan is None:
                     raise ManagementError(
                         _("The update plan changed. Check again and review a new preview.")
                     )
                 plan = self._remaining_plan(original, check.plan, verified)
-                if self.cancelled:
-                    raise OperationCancelled(_("The update operation was cancelled."))
+                self._check_cancelled()
                 result = provider.execute_update(app, plan, updating)
                 if result.restart_hint:
                     hints.append(result.restart_hint)

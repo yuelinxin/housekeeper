@@ -294,6 +294,8 @@ def test_check_uses_one_monotonic_progress_for_all_sources():
     ]
     assert {fraction for _, fraction, _ in phases} == {0, 1 / 3, 2 / 3}
     assert all("of 3)" in message for message, _, _ in phases)
+    # The timeout on the Updates page can still see progress within one check.
+    assert len({message for message, fraction, _ in phases if fraction == 0}) == 5
     assert any(not cancel for _, _, cancel in phases)
 
 
@@ -568,6 +570,31 @@ def test_package_updates_download_in_groups_before_each_installs_in_turn():
     ]
 
 
+def test_group_download_progress_is_visible_before_an_update_completes():
+    records = [replace(app(key), provider="rpm") for key in ("a", "b")]
+    events = []
+
+    def download(_plans, progress):
+        for fraction in (0.2, 0.2, 0.7):
+            progress("Downloading", fraction, True)
+        raise OperationCancelled("Cancelled")
+
+    provider = NS(download_updates=download)
+    batch = UpdateBatch(lambda _record: provider, records)
+    batch.execute(
+        [UpdateItem(record, plan(record), (record.name,)) for record in records],
+        lambda *args: events.append(args),
+        downloads=2,
+    )
+    # A changed source percentage resets the inactivity timer even while the
+    # overall progress bar stays at the first app.
+    assert events[1:] == [
+        ("Downloading (20%)", 0, True),
+        ("Downloading (20%)", 0, True),
+        ("Downloading (70%)", 0, True),
+    ]
+
+
 def test_one_parallel_download_keeps_each_update_fetching_its_own():
     _result, calls = download_batch(["rpm", "rpm", "rpm"], downloads=1)
     assert [call[0] for call in calls] == ["install"] * 3
@@ -587,3 +614,48 @@ def test_cancelled_group_download_installs_nothing():
 
     result, calls = download_batch(["rpm", "rpm"], downloads=2, download=cancel)
     assert result.outcome == Outcome.CANCELLED and not calls
+
+
+def test_timeout_during_non_interruptible_write_skips_remaining_apps():
+    records = [app(), app("b")]
+    executed = []
+
+    def execute(record, _plan, _progress):
+        executed.append(record.key)
+        batch.request_cancel(interrupt=False)
+        return OperationResult(Outcome.SUCCESS, "Done")
+
+    provider = NS(
+        request_cancel=lambda: pytest.fail("Interrupted an active write"),
+        prepare_update=lambda record, *_: UpdateCheckResult(UpdateState.AVAILABLE, plan(record)),
+        execute_update=execute,
+    )
+    batch = UpdateBatch(lambda _record: provider, records)
+    result = batch.execute(
+        [UpdateItem(record, plan(record), (record.name,)) for record in records],
+        lambda *_: None,
+    )
+    assert executed == ["a"] and result.completed_app_keys == ("a",)
+    assert result.outcome == Outcome.PARTIAL
+
+
+def test_cancelled_download_cannot_fall_through_to_package_preview():
+    records = [replace(app(key), provider="rpm") for key in ("a", "b")]
+    provider = NS(
+        request_cancel=lambda: None,
+        prepare_update=lambda *args, **kwargs: pytest.fail("Preview after cancel"),
+        execute_update=lambda *args: pytest.fail("Install after cancel"),
+    )
+    batch = UpdateBatch(lambda _app: provider, records)
+
+    def download(_plans, _progress):
+        # The backend can finish a read and return normally after a cancel request.
+        batch.request_cancel()
+
+    provider.download_updates = download
+    result = batch.execute(
+        [UpdateItem(record, plan(record), (record.name,)) for record in records],
+        lambda *_: None,
+        downloads=2,
+    )
+    assert result.outcome == Outcome.CANCELLED and not result.completed

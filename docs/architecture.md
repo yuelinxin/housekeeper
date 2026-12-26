@@ -110,19 +110,22 @@ is imported by libflatpak. Downloads follow redirects only to HTTPS. See the
 [Flatpak repository format](https://docs.flatpak.org/en/latest/flatpak-command-reference.html#flatpak-flatpakrepo).
 
 Repository work runs on the serialized management worker. Changes cancel obsolete
-installer searches and clear their catalogues on the search worker, after any in-flight
-search finishes. Successful writes refresh inventory and invalidate update previews;
-failures also invalidate previews because a backend may have already saved its change.
+installer searches and queue each catalogue reset on its own search worker, after
+any in-flight search finishes. Successful writes refresh inventory and invalidate
+update previews. Failures also invalidate previews because a backend may have
+already saved its change.
 The preferences window stays open during a write, and late read callbacks are ignored
 after it closes.
 
 ## Adding applications
 
 Installation lives on the Install Apps page, listed above Updates in the sidebar. One
-search box covers Flatpak, the native package type and, where snapd runs, Snap. The
-service searches them in turn on the search worker and reports each source as it
-finishes, so a slow PackageKit query does not hold back Flatpak results. A source that
-fails is named under the results rather than failing the search. Copies of one app are
+search box covers Flatpak, the native package type and, where snapd runs, Snap.
+Each has a dedicated single-thread executor so they can search concurrently while
+keeping catalogue access on the same thread. Each batch replaces the previous
+matches from that source. The page updates existing rows in place and shows a
+spinner below them until all sources finish. A failed source is named under the
+results and earlier matches stay available. Copies of one app are
 merged by AppStream ID (Flatpak app IDs and snapd's `common-ids` included, `.desktop`
 suffixes ignored) into one row. Rows sort by named match, then the best rank any
 source gave them. Native packages outside the AppStream catalogue are collapsed under
@@ -135,21 +138,53 @@ so its page opens on it with View Details, which opens the installed app's own p
 over the install page; another source can still be chosen and installed. An installed
 copy the inventory does not list (a package without a desktop entry) shows Installed
 and offers nothing. The installer refuses a candidate flagged installed.
+
+Native and Flatpak results carry localized AppStream screenshot references, with
+the default image first. Snap results use screenshot entries from snapd. Search
+does not download the images. While an app's install page is visible, a separate
+worker retrieves up to eight distinct screenshots from the selected source, one
+at a time. Each request and redirect requires HTTPS. Downloads are limited to
+4 MiB per image with an eight-second budget checked between reads. The worker
+decodes raster previews at up to 1280 × 960 pixels. Switching sources or leaving
+the page cancels pending work. Failed images are skipped, and the gallery stays
+hidden when no previews are available.
+
 Install from File… (on the empty search page), dropping a file onto the page and opening a
 file with Housekeeper (from a file manager's Open With) accept AppImages, native
 packages (`.rpm` or `.deb`, matching the host), `.flatpakref` files and `.flatpak`
 bundles; a `.flatpakrepo` opens Software Sources, which asks which installation takes it
-when more than one can. Package and Flatpak files are read on the search worker before
-anything is offered: PackageKit's local details give a package's name, version and
-summary, and a bundle's own AppStream data and icon give its name. A `.flatpakref` is
+when more than one can. The native search worker reads package and Flatpak files
+before offering installation. PackageKit's local details give a package's name, version,
+architecture and summary. Flatpak bundles can supply an icon and embedded AppStream
+metadata, including the developer and version. A `.flatpakref` is
 read once (at most 1 MB) and installed from exactly those reviewed bytes; any other
 file is refused if its device, inode, size or modification time changed after review.
 
-Every choice opens the same install page: icon, name and summary, then the options for
-that kind of app, then Install. For a search result, Install From lists every source
-offering the app, each Flatpak installation and remote separately, ordered by the
-Preferred Source setting (Flatpak by default). Web apps take a URL, name, browser and
-icon; AppImages a file, name and icon. Package files are installed with
+The install page places the action beside the icon, name and summary. Search results
+use an `Adw.SplitButton`. Its arrow opens the Install From menu even for one source
+or when the main action is disabled. The menu lists each Flatpak installation and
+remote separately and follows the Preferred Source setting (Flatpak by default).
+Choosing a source updates the package details and screenshots. Only the main button
+starts installation. If more sources arrive, the menu keeps the selected package.
+Starting an installation stops the search and keeps the results already shown.
+
+The details list shows the developer and version provided by the selected source.
+Native packages use the PackageKit version. Flatpak uses the newest release in the
+matching AppStream catalogue and keeps the branch in the package label. An installed
+copy uses the inventory version when available. Snap publishers are labelled separately
+when no developer is listed. Missing developer and version fields stay hidden.
+
+Estimated Installed Size covers the app itself. Flatpak refs and bundles report
+installed bytes, Snap can supply `installed-size`, and an AppImage uses the size
+of the copy Housekeeper will keep. Local native packages use PackageKit's file
+details. For search results, only the selected native package triggers a background
+GetDetails query. Changing sources, leaving the page, starting installation or
+reaching the request timeout cancels any pending estimate. The inventory size
+takes priority for an installed copy. Missing sizes display Unknown. Download
+sizes, dependencies, shared runtimes and user data are excluded.
+
+Web apps take a URL, name, browser and icon. AppImages take a file, name and icon.
+Package files are installed with
 `ONLY_TRUSTED` unless Allow Unverified Package is on, which PackageKit authorizes
 separately; the Allow Unverified Packages preference starts that switch on. A
 signature rejection names the switch and the preference; PackageKit's dnf5 backend
@@ -163,23 +198,23 @@ bundles without an update source. A failed or cancelled installation keeps the
 page; success returns to an empty search. Showing the search page, including on return
 from an install page, focuses its search field.
 Inventory refresh lives in the sidebar menu; the Updates page
-retains its own refresh action. Package searches debounce for 400 ms on a separate
-single worker, cancel obsolete requests, and discard callbacks after input changes
-or window closure. Results retain the exact PackageKit ID or Flatpak installation,
-remote and full ref. At most 12 candidates are shown. A query may be a phrase: runs
-of whitespace collapse to single spaces, and each word may contain letters, digits and
+retains its own refresh action. Package searches start 200 ms after the last edit.
+Changing the input or closing the window cancels outstanding requests and discards
+late callbacks. Results retain the exact PackageKit ID or Flatpak installation,
+remote and full ref. Each source returns up to 12 candidates. Queries can include
+multiple words. Runs of whitespace collapse to single spaces. Each word can contain letters, digits and
 `. + : -`. AppStream searches and the Snap Store receive the whole phrase; searches that
 can only match package names or app IDs use its longest word. A phrase counts as naming
 an app only when every word appears in the app's name.
 
 Native search first matches desktop applications in the distribution's AppStream
-catalogue (`LOAD_OS_CATALOG` only; loaded once on the search worker and dropped with
+catalogue (`LOAD_OS_CATALOG` only; loaded once on the native worker and dropped with
 the remote catalogues), so app names, summaries and keywords match while libraries,
 plugins and `-devel` packages never appear. Apps whose name contains the query come
 first, then AppStream's relevance order; rows show the catalogue name and icon. Their
 package names are resolved to exact PackageKit IDs, the installed one for an installed
-package. When the catalogue is missing or nothing it matches is installable, as for
-many third-party repositories,
+package. If all resolved matches are installed, they appear before the fallback
+search begins. When the catalogue is missing or nothing it matches is installable,
 search falls back to PackageKit name search with the GUI filter (packages with
 `application()` provides, i.e. a desktop file), ordered by exact name, prefix,
 substring and simple spelling similarity, with at most one shorter-prefix retry of
@@ -200,7 +235,9 @@ addons and runtimes are excluded. Without any catalogue match, for example after
 typo, app IDs are ranked as before. Either way, the shown rows use the catalogue's
 name, summary and cached icon (from the catalogue's `icons/<size>` directory, plain
 file names only) where the remote lists the app, and keep the remote, scope and
-branch in the subtitle. A remote's enumerated catalogue is reused for two minutes, so
+branch in the subtitle. Matches appear as remotes finish and are ranked together
+as more arrive. Direct ID matches appear before the fuzzy search runs. A remote's
+enumerated catalogue is reused for two minutes, so
 successive keystrokes re-rank it instead of re-reading every remote summary.
 Selecting a result is required before installation.
 
@@ -264,9 +301,10 @@ also removes the new application copy if saving its icon fails.
 
 Installations reuse the serialized management worker, progress, cancellation,
 close protection and post-operation inventory refresh. Snap Store handoffs are not
-reported as completed installations. Package-manager cancellation
-does not promise rollback of dependencies already installed; Flatpak reports
-completed operations separately if a later operation fails.
+reported as completed installations. Cancelling an AppImage import stops the private
+metadata reader and removes the new copy. The original file stays in place.
+Package-manager cancellation does not roll back dependencies already installed.
+Flatpak reports completed operations separately if a later operation fails.
 PackageKit's search snapshot can briefly lag a completed transaction even with the
 not-installed filter; inventory refresh still reads the native package database.
 
@@ -329,14 +367,17 @@ during an active operation keeps the window alive and explains that the task mus
 finish or be safely cancelled.
 
 Progress never blocks the window. The Activity button at the top left of the
-sidebar spins while anything runs. Its popover lists running work, the window's one
-operation and any inventory refresh, with the latest progress line, a bar that pulses
+sidebar spins while work is active and has not timed out. Its popover lists the
+window's operation and any inventory refresh, with the latest progress line, a bar that pulses
 while the fraction is unknown, and Cancel, updated in place rather than rebuilt per
-callback. The page an operation started from shows a spinner with the latest
-progress line and Cancel: an install's replaces its Install button, an app's removal,
-update or icon change shows under that app's actions, and on Updates a check or batch
-update replaces the status icon and list, as Install Apps' search does. They follow
-the activity only while their page is on screen and catch up when it returns. A running operation still blocks other operations and window closing.
+callback. During installation the latest status and progress bar replace the app
+summary under its name. Cancel replaces Install on the right, centered on the same
+row as the icon and app information. Removing, updating or changing the icon of an
+installed app shows progress under its actions. On Updates a check replaces the
+list with a spinner. Batch updates show progress in each app's row.
+Pages follow the activity while on screen and
+catch up when they return. A running operation still blocks other operations and
+window closing.
 Cancel is dimmed rather than hidden while a phase cannot be interrupted, so it does
 not flash, and reads "Cancelling…" once requested. Successful and cancelled results
 are toasts naming what finished, with Details for the full message; partial and
@@ -349,7 +390,16 @@ kept; inventory refreshes are kept only when they fail. Software source changes 
 in Preferences and are not listed. `housekeeper.activity.ActivityLog` holds this
 state without GTK.
 
-Settings cover window geometry, view mode, sort order, hidden-entry visibility,
+Install Apps searches, network installations, update checks and update batches
+use a page-specific inactivity timer. It starts after the search delay or when
+the worker is free. New results and changes to source or app progress restart
+the timer. The default is 30 seconds, configurable with `request-timeout`.
+Expiry stops the loading indicators, displays a red banner and requests cancellation.
+The banner remains until the next attempt. During a non-interruptible write,
+the batch skips subsequent apps and the current provider receives the request
+when it allows cancellation. The final result still records any completed changes.
+
+Settings also cover window geometry, view mode, sort order, hidden-entry visibility,
 and update-check mode, interval and participating sources.
 Missing metadata is reported as unknown; package origin and executable locations
 are never inferred from display names. No network metadata refresh is initiated
@@ -587,15 +637,15 @@ installation/target context, keeping the visible dialog to the consequence and t
 Flatpak user-data switch. Both dialogs still pass the original plans
 to execution, with Cancel as the default response.
 
-The Updates navigation row stays below the scrollable source list. In the default
-on-entry mode, activation requests a check after inventory scanning finishes when no
-saved result exists or the last successful check is at least one day old. Preferences
-can extend this interval to one week, or select manual-only checks. Manual mode also
-cancels a pending entry check waiting for inventory. Check for Updates, and Check
-Again beside the update count, request checks regardless of the selected interval or
-mode. Filesystem/focus refreshes only read inventory and invalidate changed
-rows. They never initiate a background update check. Selection and source filters are
-independent. The page uses GTK 4/libadwaita widgets and wraps actions at narrow widths.
+The Updates navigation row stays below the scrollable source list. By default,
+Housekeeper checks for updates once the initial inventory is ready, without changing
+the visible page. In Preferences, users can choose to check when opening Updates
+or only on request. Both automatic modes reuse a successful report for one day by
+default, or one week if selected. Changing modes cancels a request waiting for
+inventory. Check for Updates and Check Again bypass the selected interval and mode.
+Filesystem and focus refreshes only read inventory and invalidate changed rows.
+Selection and source filters are independent. The page uses GTK 4/libadwaita
+widgets and wraps actions at narrow widths.
 Action buttons keep their natural width at the bottom right, with selection status
 at the bottom left. This footer stays visible while the application list scrolls. Above
 the list, the update count with Check Again and the last check time; Details contains
@@ -619,10 +669,10 @@ must match; malformed files are ignored. The checked-provider set must also matc
 older caches without this field are treated as checks of both providers. Restoring a report requires an unchanged local
 app snapshot for each retained item. New or changed inventory shows a refresh reminder
 without network access. The last successful check time remains visible, and navigation
-preserves checkbox selection. Expiry is evaluated on page entry, including when an
-entry request waits for the initial inventory. Cache loading, focus refreshes, and
-leaving the page before that inventory completes do not initiate checks. No background
-timer runs; failed or cancelled checks do not renew the chosen cache lifetime.
+preserves checkbox selection. Pending automatic checks evaluate expiry after the
+initial cache load. Leaving Updates while the inventory is loading cancels an
+on-entry request. A startup request runs regardless of the visible page. There is
+no background timer. Failed or cancelled checks do not renew the chosen cache lifetime.
 Successful updates remove completed installations from the visible and saved report,
 preserving remaining selections, check errors, and the original check time. Batch results
 identify fully completed apps by key rather than display name or completed dependency names.
@@ -652,19 +702,28 @@ full dependency simulation. A failed discovery is not retried for every app in
 that context; other contexts continue independently. Provider failures are collected separately
 from successful no-update results. Cancellation returns any partial check results to
 the caller, but the page preserves its previous list, selection, status, and check time
-instead of presenting that incomplete snapshot. A brief toast acknowledges cancellation.
+instead of presenting that incomplete snapshot. A brief toast acknowledges manual cancellation.
 Checks use one determinate progress bar based on completed installation groups.
 Backend phase percentages and unknown estimates cannot reset it or switch it to
 pulse mode. Failed checks count as attempted groups; cancellation never reports
 full completion. Progress shows the application line on one line, ellipsized with the
 operation as its tooltip, so source changes do not resize the page's progress.
 During update checks, Cancel stays enabled independently of the current backend's
-ability to interrupt immediately. A click requests cooperative cancellation and
-disables the button once; a non-interruptible read can finish before cancellation
-is acknowledged. Update execution and removal still follow backend cancellation
-capabilities. Later progress callbacks cannot re-enable a requested cancellation.
-A locked
-cancellation controller follows provider changes without opening gaps between tasks.
+ability to interrupt immediately. A click disables the button, freezes progress
+and forwards the request to the current provider. The batch checks for cancellation
+between downloads, previews and execution. A locked cancellation controller follows
+provider changes. PackageKit receives a cancellable from the initial connection
+through the update. The system package manager controls when a write can stop.
+
+Flatpak checks, installs and updates and web app installs run in a fresh process
+per operation. The desktop service holds its management slot until the child returns
+the verified outcome over a private pipe. This keeps HTTP transfers separate from
+other app traffic. Some OSTree reads can finish a whole object after the transaction
+receives a cancellation request. The child requests normal cancellation and shuts
+down its own new TCP connections to wake blocked reads, including retries. It leaves
+inherited connections and local IPC alone. Without access to `/proc/self/fd`, only
+normal cancellation is available. The transaction can finish cleanup, verify
+deployed components and report partial completion.
 
 Cached rows must satisfy the same visibility and application-change rules, including
 older caches containing runtime-only plans. Filtering does not renew the timestamp.

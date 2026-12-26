@@ -13,15 +13,20 @@
     </key>
     <key name="show-hidden" type="b"><default>false</default><summary>Show hidden and auxiliary entries</summary></key>
     <key name="auto-refresh" type="b"><default>true</default><summary>Automatically refresh the application inventory</summary></key>
+    <key name="request-timeout" type="i">
+      <range min="1" max="600"/>
+      <default>30</default>
+      <summary>Seconds without new results or progress before requesting cancellation</summary>
+    </key>
     <key name="update-check-mode" type="s">
-      <choices><choice value="on-entry"/><choice value="manual"/></choices>
-      <default>'on-entry'</default>
+      <choices><choice value="on-startup"/><choice value="on-entry"/><choice value="manual"/></choices>
+      <default>'on-startup'</default>
       <summary>When to check for updates</summary>
     </key>
     <key name="update-check-interval" type="s">
       <choices><choice value="daily"/><choice value="weekly"/></choices>
       <default>'daily'</default>
-      <summary>Minimum interval between checks on entering Updates</summary>
+      <summary>Minimum interval between automatic update checks</summary>
     </key>
     <key name="update-source-rpm" type="b"><default>true</default><summary>Check RPM updates on the Updates page</summary></key>
     <key name="update-source-flatpak" type="b"><default>true</default><summary>Check Flatpak updates on the Updates page</summary></key>

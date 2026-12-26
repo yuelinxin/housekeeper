@@ -1,5 +1,5 @@
 Name:           housekeeper
-Version:        0.4.0
+Version:        0.5.0
 Release:        1%{?dist}
 Summary:        Understand and manage installed desktop applications
 License:        MIT AND CC0-1.0 AND LGPL-3.0-only
@@ -77,6 +77,12 @@ appstreamcli validate --no-net %{buildroot}%{_datadir}/metainfo/io.github.yuelin
 %{_datadir}/icons/hicolor/symbolic/apps/io.github.yuelinxin.housekeeper-symbolic.svg
 
 %changelog
+* Sat Dec 26 2026 Yuelin Xin <yuelinxin@users.noreply.github.com> - 0.5.0-1
+- Show search results as they arrive and offer sources on the Install button.
+- Preview screenshots, developer, version and estimated installed size.
+- Check for updates at startup by default and cancel stalled requests.
+- Improve download cancellation and keep progress beside the app name.
+
 * Tue Nov 24 2026 Yuelin Xin <yuelinxin@users.noreply.github.com> - 0.4.0-1
 - Add native packages for Ubuntu 24.04, Debian 13 and Arch Linux.
 - Bundle the interface's symbolic icons so they match on every desktop.

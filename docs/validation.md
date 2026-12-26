@@ -1,5 +1,23 @@
 # Validation record
 
+## v0.5.0 release checks — December 26, 2026
+
+- The version checks cover Python, Meson, both RPM version entries, Debian,
+  AppStream and CHANGELOG. Release notes name the exact DEB files for Ubuntu
+  24.04 and Debian 13 and the Arch package for this version.
+- Fedora 45 local checks passed for Meson compilation and staged installation,
+  the version command, AppStream, the desktop entry, GSettings, Ruff and mypy.
+  The Python suite passed 838 tests and skipped one because the host lacks
+  `dpkg-query`. The source archive reproducibility test passed.
+- Headless GTK checks exercised search batches, switching installation sources,
+  screenshot navigation, download cancellation and inactivity timeouts. Visual
+  checks covered single and multiple sources, both color schemes, 360-pixel
+  windows and right-to-left menus.
+- Cached Flatpak metadata distinguished installed sizes from download sizes for
+  Firefox in Fedora Flatpaks and Flathub. PackageKit reported the installed RPM
+  size for Firefox and separate installed and download sizes for GNOME Chess.
+  These read-only checks did not install software on the host.
+
 ## v0.4.0 release checks — November 24, 2026
 
 - Python, Meson, the RPM spec and its changelog, the Debian changelog, AppStream and

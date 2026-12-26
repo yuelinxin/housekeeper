@@ -47,10 +47,35 @@
   background: transparent;
   box-shadow: none;
 }
-/* The FlowBox only arranges buttons; hover feedback belongs to each pill button. */
-.detail-actions > flowboxchild {
+/* Keep the app name and actions on one row even on a phone-width page. */
+.compact-app-header .title-1 { font-size: 1.25em; }
+.compact-app-header .dim-label { font-size: 0.88em; }
+.compact-app-header button.pill {
+  padding-left: 10px;
+  padding-right: 10px;
+}
+/* A single capsule with Adwaita's split-button divider and separate hit targets. */
+splitbutton.pill { border-radius: 999px; }
+splitbutton.pill > button { padding: 10px 24px; }
+splitbutton.pill > menubutton > button { padding: 10px 12px; }
+splitbutton.pill > button:dir(ltr),
+splitbutton.pill > menubutton > button:dir(rtl) { border-radius: 999px 0 0 999px; }
+splitbutton.pill > button:dir(rtl),
+splitbutton.pill > menubutton > button:dir(ltr) { border-radius: 0 999px 999px 0; }
+.compact-app-header splitbutton.pill > button { padding: 10px 14px; }
+.compact-app-header splitbutton.pill > menubutton > button { padding: 10px 8px; }
+/* Give every screenshot the same space, including portrait and loading states. */
+.screenshot-frame {
+  min-height: 300px;
+  border-radius: 12px;
+}
+/* Tint only the inline carousel. The enlarged view uses the window background. */
+.screenshot-gallery .screenshot-frame > carousel { background: alpha(currentColor, 0.055); }
+.compact-app-header ~ .screenshot-gallery .screenshot-frame { min-height: 180px; }
+.screenshot-frame button.preview {
+  padding: 0;
   background: transparent;
-  box-shadow: none;
+  border-radius: 12px;
 }
 /* An update row's checkbox fills the row so all of it is clickable. */
 checkbutton.update-check { padding: 15px; }
@@ -64,6 +89,11 @@ row.install-result > box.header > box.title {
 .boxed-list > row.update-selected { background: alpha(@accent_bg_color, 0.12); }
 /* Short enough to leave an update's name and versions room on narrow windows. */
 progressbar.update-progress > trough { min-width: 96px; }
+banner.request-timeout > revealer > widget {
+  background-color: mix(@window_bg_color, @error_bg_color, 0.20);
+  color: @error_color;
+}
+banner.request-timeout button { color: @error_color; }
 /* Page search fields share one taller style across Apps and Install Apps. */
 .page-search { min-height: 40px; }
 /* One status page size for every page: between Adwaita's 128px default and 96px compact. */

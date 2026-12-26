@@ -22,14 +22,17 @@ from housekeeper.installations import (
 )
 from housekeeper.models import Action, ManagementError, OperationCancelled, Outcome, Source
 from housekeeper.providers import install as backend
+from housekeeper.screenshots import Screenshot
 from housekeeper.services import collect
 
 
 @pytest.fixture(autouse=True)
-def forget_remote_refs():
+def forget_catalogues():
     backend.forget_remote_refs()
+    backend.forget_native_apps()
     yield
     backend.forget_remote_refs()
+    backend.forget_native_apps()
 
 
 @pytest.fixture
@@ -130,14 +133,14 @@ def test_web_exec_percent_and_metacharacters_stay_in_one_argument(local_install)
     ],
 )
 def test_invalid_urls(url):
-    from housekeeper.website_icons import _http_url
+    from housekeeper.web_fetch import http_url
 
     with pytest.raises(ManagementError):
         normalize_url(url)
     # Fetched icon and redirect URLs share the same rules as typed launcher URLs.
     if "://" in url:
         with pytest.raises(ValueError):
-            _http_url(url)
+            http_url(url)
 
 
 def test_a_scheme_inside_the_path_or_query_does_not_replace_the_missing_one():
@@ -369,6 +372,8 @@ def app_component(title, summary, icon="", app_id=""):
         get_summary=lambda: summary,
         get_icons=lambda: icons,
         get_id=lambda: app_id,
+        get_developer=lambda: None,
+        get_screenshots_all=lambda: [],
     )
 
 
@@ -423,13 +428,47 @@ def test_desktop_package_fallback_without_an_installable_catalogue_match(monkeyp
     client, pk, found = packagekit(
         monkeypatch, [chrome, firefox], installed=[firefox, rpm_package("kate")], apps=apps
     )
-    candidates = Installer().search("rpm", "chrome")
+    early = []
+
+    def partial(batch):
+        client.search_names.assert_not_called()
+        early.append(batch)
+
+    candidates = Installer().search("rpm", "chrome", partial)
     # An installed catalogue match is listed, but does not stop the search for others.
     shown = [("kate", "Kate")] if apps else []
+    assert early == ([candidates[:1]] if apps else [])
     assert [(c.name, c.title) for c in candidates] == [*shown, ("google-chrome-stable", "")]
     assert [c.installed for c in candidates] == [True] * len(shown) + [False]
+    assert candidates[-1].version == "1" and candidates[-1].developer == ""
     # Only packages that provide a desktop application: no plugins, libraries or -devel.
     assert client.search_names.call_args.args[0] & 1 << pk.FilterEnum.GUI
+
+
+def test_native_size_only_reads_the_selected_package(monkeypatch):
+    candidate = InstallCandidate("rpm", "editor", "editor;1;x86_64;updates")
+    client, _pk, result = packagekit(monkeypatch)
+    client.set_interactive = Mock()
+    client.get_details = Mock(return_value=result)
+    other = NS(get_package_id=lambda: "editor;2;x86_64;testing", get_size=lambda: 3000)
+    exact = NS(get_package_id=lambda: candidate.target, get_size=lambda: 4200)
+    result.get_details_array = lambda: [other, exact]
+    cancel = Gio.Cancellable()
+    assert backend.package_installed_size(candidate, cancel) == 4200
+    assert client.get_details.call_args.args[:2] == ([candidate.target], cancel)
+    client.set_interactive.assert_called_once_with(False)
+    result.get_details_array = lambda: [other]
+    assert backend.package_installed_size(candidate, cancel) is None
+    installed = replace(candidate, target="editor;1;x86_64;installed:updates", installed=True)
+    exact.get_package_id = lambda: "editor;1;x86_64;installed"
+    result.get_details_array = lambda: [exact]
+    assert backend.package_installed_size(installed, cancel) == 4200
+    assert backend.package_installed_size(candidate, cancel) is None
+
+
+@pytest.mark.parametrize("size", [None, 0, -1, 2**64 - 1, False, "not a size"])
+def test_unavailable_size_does_not_turn_into_a_disk_estimate(size):
+    assert backend.installed_bytes(size) is None
 
 
 def test_package_search_typo_fallback_and_install_exact_selected_id(monkeypatch):
@@ -496,6 +535,7 @@ def test_flatpak_search_keeps_scope_branch_and_remote(monkeypatch):
             get_kind=lambda: kind,
             get_arch=lambda: arch,
             get_branch=lambda: branch,
+            get_installed_size=lambda: 0,
             format_ref=lambda: f"app/{name}/{arch}/{branch}",
         )
 
@@ -532,6 +572,8 @@ def test_flatpak_search_keeps_scope_branch_and_remote(monkeypatch):
     assert {c.context for c in candidates} == {"/user/flatpak", "/system/flatpak"}
     assert {c.remote for c in candidates} == {"flathub"}
     assert all(c.target.startswith("app/org.mozilla.firefox/x86_64/") for c in candidates)
+    assert all(not c.version and not c.developer for c in candidates)
+    assert all(c.installed_size is None for c in candidates)
 
 
 def flatpak_installation(refs, monkeypatch, warnings=(), path="/user/flatpak"):
@@ -565,6 +607,8 @@ def flatpak_ref(name, kind=1, arch="x86_64", branch="stable", origin="flathub"):
         get_kind=lambda: kind,
         get_arch=lambda: arch,
         get_branch=lambda: branch,
+        get_installed_size=lambda: 353000000,
+        get_download_size=lambda: 134000000,
         format_ref=lambda: f"app/{name}/{arch}/{branch}",
     )
 
@@ -600,6 +644,39 @@ def test_remote_catalogue_is_enumerated_once_across_keystrokes(monkeypatch):
     backend.forget_remote_refs()
     assert Installer().search("flatpak", "firefox")
     assert installation.list_remote_refs_sync.call_count == 2
+
+
+def test_flatpak_reports_matches_before_querying_the_next_remote(monkeypatch):
+    installation = flatpak_installation([], monkeypatch)
+    remote = installation.list_remotes(None)[0]
+    second = NS(**vars(remote))
+    second.get_name = lambda: "second"
+    installation.list_remotes = lambda _: [remote, second]
+    installation.list_installed_refs = lambda _: [flatpak_ref("org.example.Notes")]
+    batches = []
+
+    def refs(name, _cancel):
+        if name == "flathub":
+            return [flatpak_ref("org.example.Notes")]
+        assert len(batches) == 1
+        assert batches[0][0].installed and batches[0][0].remote == "flathub"
+        return [flatpak_ref("org.example.Notes"), flatpak_ref("org.example.NotesPlus")]
+
+    installation.list_remote_refs_sync.side_effect = refs
+    matches = Installer().search("flatpak", "notes", batches.append)
+    assert batches[0] == matches[:1]
+    assert [c.name for c in matches] == ["org.example.Notes", "org.example.NotesPlus"]
+    assert matches[1].remote == "second"
+
+
+def test_flatpak_shows_direct_id_matches_before_fuzzy_matches(monkeypatch):
+    flatpak_installation(
+        [flatpak_ref("org.example.Notes"), flatpak_ref("org.example.Note")], monkeypatch
+    )
+    batches = []
+    matches = Installer().search("flatpak", "notes", batches.append)
+    assert [c.name for c in matches] == ["org.example.Notes", "org.example.Note"]
+    assert batches == [matches[:1]]
 
 
 def test_an_installed_application_is_marked_in_a_cached_catalogue(monkeypatch):
@@ -730,7 +807,17 @@ def test_snap_search_keeps_store_package_name(monkeypatch, tmp_path):
                         "name": "firefox",
                         "title": "Firefox",
                         "summary": "Browser",
+                        "version": "140.0",
+                        "installed-size": 240000000,
+                        "download-size": 80000000,
+                        "publisher": {"display-name": "Mozilla", "username": "mozilla"},
                         "common-ids": ["org.mozilla.firefox.desktop"],
+                        "media": [
+                            {"type": "icon", "url": "https://store.example/icon.png"},
+                            {"type": "screenshot", "url": "https://store.example/app.png"},
+                            {"type": "screenshot", "url": "https://store.example/app.png"},
+                            {"type": "screenshot", "url": None},
+                        ],
                     },
                     {"name": "other"},
                 ],
@@ -743,7 +830,11 @@ def test_snap_search_keeps_store_package_name(monkeypatch, tmp_path):
     result = Installer().search("snap", "fire")
     assert len(result) == 1 and result[0].name == "firefox"
     assert result[0].title == "Firefox" and result[0].summary == "Browser"
+    assert result[0].version == "140.0" and result[0].publisher == "Mozilla"
+    assert result[0].installed_size == 240000000
+    assert result[0].developer == ""
     assert result[0].app_id == "org.mozilla.firefox.desktop"
+    assert result[0].screenshots == (Screenshot("https://store.example/app.png"),)
     connection.request.assert_called_once_with("GET", "/v2/find?q=fire")
     connection.close.assert_called_once()
 
@@ -797,7 +888,13 @@ def test_appstream_catalogue_yields_only_packaged_desktop_apps(tmp_path, monkeyp
         '<?xml version="1.0"?>\n<components version="1.0" origin="fixture">'
         '<component type="desktop-application"><id>org.example.Editor</id>'
         "<name>Example Editor</name><summary>Edit text files</summary>"
-        f'<pkgname>example-editor</pkgname><icon type="local">{icon}</icon></component>'
+        "<developer_name>Editor Team</developer_name>"
+        '<releases><release version="9.0" timestamp="1750000000"/></releases>'
+        f'<pkgname>example-editor</pkgname><icon type="local">{icon}</icon>'
+        '<screenshots><screenshot type="default"><caption>Editing</caption>'
+        '<image type="source">https://example.org/editor.png</image>'
+        '<image type="thumbnail" width="624" height="351">http://example.org/small.png</image>'
+        "</screenshot></screenshots></component>"
         '<component type="desktop-application"><id>org.example.Bundled</id>'
         "<name>Bundled Editor</name><summary>Edit text from a bundle</summary>"
         '<bundle type="flatpak">app/org.example.Bundled/x86_64/stable</bundle></component>'
@@ -818,7 +915,12 @@ def test_appstream_catalogue_yields_only_packaged_desktop_apps(tmp_path, monkeyp
     assert list(apps) == ["example-editor"]
     assert apps["example-editor"].get_name() == "Example Editor"
     assert backend.appstream_icon(apps["example-editor"]) == str(icon)
-    backend.forget_remote_refs()
+    packagekit(monkeypatch, available=[rpm_package("example-editor")], apps=apps)
+    candidate = Installer().search("rpm", "edit")[0]
+    # The selected distro package can differ from the latest upstream release.
+    assert candidate.developer == "Editor Team" and candidate.version == "1"
+    assert candidate.screenshots == (Screenshot("https://example.org/editor.png", "Editing"),)
+    backend.forget_native_apps()
     assert backend._appstream == []
 
 
@@ -840,9 +942,23 @@ def test_flatpak_search_uses_each_remotes_appstream_catalogue(tmp_path, monkeypa
         return (
             f'<component type="{kind}"><id>{ident}</id><name>{name}</name>{keywords}'
             f'<summary>{summary}</summary><bundle type="flatpak">{ref}</bundle>'
+            '<developer id="org.example"><name>Video &amp; Audio</name></developer>'
+            '<releases><release version="1.9" timestamp="1700000000"/>'
+            '<release version="1.10" timestamp="1750000000"/></releases>'
             f'<icon type="cached" width="64" height="64">{ident}.png</icon>'
             f'<icon type="cached" width="128" height="128">{ident}.png</icon>'
             f'<icon type="cached" width="128" height="128" scale="2">{ident}.png</icon>'
+            "<screenshots>"
+            '<screenshot><image type="source">https://example.org/second.png</image></screenshot>'
+            '<screenshot type="default"><caption>Recording</caption>'
+            '<image type="source" width="3840" height="2160">https://example.org/full.png</image>'
+            '<image type="thumbnail" width="224" height="126">https://example.org/tiny.png</image>'
+            '<image type="thumbnail" width="1248" height="702">https://example.org/main.png</image>'
+            "</screenshot>"
+            '<screenshot><image type="source">https://example.org/second.png</image></screenshot>'
+            '<screenshot><image type="source">file:///local.png</image></screenshot>'
+            '<screenshot><video codec="vp9">https://example.org/video.webm</video></screenshot>'
+            "</screenshots>"
             "</component>"
         )
 
@@ -878,7 +994,13 @@ def test_flatpak_search_uses_each_remotes_appstream_catalogue(tmp_path, monkeypa
     assert studio.title == "OBS Studio" and studio.remote == "flathub"
     assert studio.app_id == "com.obsproject.Studio" and studio.origin == "Flathub · User"
     assert studio.summary == "Live stream and record videos"
+    assert studio.developer == "Video & Audio" and studio.version == "1.10"
+    assert studio.installed_size == 353000000
     assert studio.icon == str(directory / "icons/128x128@2/com.obsproject.Studio.png")
+    assert studio.screenshots == (
+        Screenshot("https://example.org/main.png", "Recording"),
+        Screenshot("https://example.org/second.png"),
+    )
     assert studio.description.startswith("Live stream and record videos · com.obsproject.Studio")
     assert found[2].icon == ""  # A cached icon that is missing on disk is not shown.
     # The parsed catalogue is reused until Flatpak publishes a new one.
@@ -1031,13 +1153,49 @@ def test_a_flatpakref_is_reviewed_with_its_source_and_signing(monkeypatch, tmp_p
         "Notes",
         "org.example.Notes",
     )
-    assert package.summary == "Take notes" and package.version == "stable"
+    assert package.summary == "Take notes" and package.branch == "stable"
+    assert not package.version
     assert package.origin == "dl.example.org" and package.verified
     assert package.adds_remote == "example" and package.runtime_repo
     assert package.installations == (("/user/flatpak", "User"),)
     assert package.data == path.read_bytes()
     unsigned = flatpakref(tmp_path, Name="org.example.Notes", Url="https://dl.example.org/")
     assert not Installer().inspect(str(unsigned)).verified
+
+
+def test_bundle_reads_developer_and_version_separately_from_branch(monkeypatch, tmp_path):
+    import gzip
+
+    if backend.load_appstream() is None:
+        pytest.skip("AppStream introspection is unavailable")
+    xml = (
+        b'<components version="1.0"><component type="desktop-application">'
+        b"<id>org.example.Notes</id><name>Notes</name><summary>Write notes</summary>"
+        b'<developer id="org.example"><name>Notes Team</name></developer>'
+        b'<releases><release version="2.1" timestamp="1750000000"/></releases>'
+        b"</component></components>"
+    )
+    flatpak_installation([], monkeypatch)
+    fp = backend.load_flatpak()
+    bundle = Mock()
+    bundle.get_kind.return_value = fp.RefKind.APP
+    bundle.get_name.return_value = "org.example.Notes"
+    bundle.get_branch.return_value = "stable"
+    bundle.get_installed_size.return_value = 20000000
+    bundle.get_appstream.return_value = GLib.Bytes.new(gzip.compress(xml))
+    bundle.get_icon.return_value = bundle.get_origin.return_value = None
+    bundle.get_runtime_repo_url.return_value = None
+    fp.BundleRef = NS(new=lambda _: bundle)
+    monkeypatch.setattr(backend, "load_flatpak", lambda: fp)
+    path = tmp_path / "notes.flatpak"
+    path.write_bytes(b"flatpak")
+    package = Installer().inspect(str(path))
+    assert (package.title, package.summary) == ("Notes", "Write notes")
+    assert (package.developer, package.version, package.branch) == ("Notes Team", "2.1", "stable")
+    assert package.installed_size == 20000000
+    bundle.get_appstream.return_value = None
+    package = Installer().inspect(str(path))
+    assert package.title == "org.example.Notes" and not package.developer and not package.version
 
 
 @pytest.mark.parametrize(
@@ -1102,7 +1260,11 @@ def package_file_backend(monkeypatch, native="rpm"):
         client_error_quark=lambda: GLib.quark_from_string("pk-client-error-quark"),
     )
     client = Mock()
-    details = NS(get_package_id=lambda: "notes;2.0-1;x86_64;local", get_summary=lambda: "Notes")
+    details = NS(
+        get_package_id=lambda: "notes;2.0-1;x86_64;local",
+        get_summary=lambda: "Notes",
+        get_size=lambda: 3000000,
+    )
     client.get_details_local.return_value = NS(get_details_array=lambda: [details])
     client.install_files.return_value = NS(get_error_code=lambda: None)
     monkeypatch.setattr(backend, "native_package_source", lambda: (native, native.upper()))
@@ -1117,7 +1279,8 @@ def test_a_package_file_is_read_before_installing(monkeypatch, tmp_path):
     path.write_bytes(b"rpm")
     package = Installer().inspect(str(path))
     assert (package.kind, package.name, package.summary) == ("rpm", "notes", "Notes")
-    assert package.version == "2.0-1 · x86_64"
+    assert package.version == "2.0-1" and package.arch == "x86_64"
+    assert package.installed_size == 3000000
     assert client.get_details_local.call_args.args[0] == [str(path)]
     deb = tmp_path / "notes_2.0_amd64.deb"
     deb.write_bytes(b"deb")

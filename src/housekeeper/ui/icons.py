@@ -5,7 +5,7 @@ from pathlib import Path
 import gi
 
 gi.require_version("Gtk", "4.0")
-from gi.repository import Gio, Gtk
+from gi.repository import Gdk, Gio, Gtk
 
 FALLBACK_ICON = "application-x-executable"
 
@@ -49,6 +49,10 @@ def _unwatch_theme(image):
 
 def _reload_icon(image, *_args):
     icon = image._housekeeper_icon
+    if isinstance(icon, Gdk.Texture):
+        # Resizing a package preview must keep its embedded icon.
+        image.set_from_paintable(icon)
+        return
     size = max(16, image.get_pixel_size())
     scale = image.get_scale_factor()
     if Path(icon).is_absolute() and Path(icon).is_file():

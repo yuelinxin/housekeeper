@@ -3,15 +3,16 @@ import os
 import subprocess
 import sys
 
-# Python runs from the source tree, so rebuild resources before importing its UI.
-result = subprocess.run(['@MESON_COMMAND@', 'compile', '-C', '@BUILD_DIR@'])
-if result.returncode:
-    raise SystemExit(result.returncode)
+if __name__ == '__main__':
+    # Python runs from the source tree, so rebuild resources before importing its UI.
+    result = subprocess.run(['@MESON_COMMAND@', 'compile', '-C', '@BUILD_DIR@'])
+    if result.returncode:
+        raise SystemExit(result.returncode)
 
-sys.path.insert(0, '@SOURCE_DIR@')
-os.environ['HOUSEKEEPER_RESOURCE_FILE'] = '@BUILD_DIR@/data/housekeeper.gresource'
-os.environ['GSETTINGS_SCHEMA_DIR'] = '@BUILD_DIR@/data'
-os.environ['HOUSEKEEPER_ICON_DIR'] = '@ICON_DIR@'
-from housekeeper.application import main
+    sys.path.insert(0, '@SOURCE_DIR@')
+    os.environ['HOUSEKEEPER_RESOURCE_FILE'] = '@BUILD_DIR@/data/housekeeper.gresource'
+    os.environ['GSETTINGS_SCHEMA_DIR'] = '@BUILD_DIR@/data'
+    os.environ['HOUSEKEEPER_ICON_DIR'] = '@ICON_DIR@'
+    from housekeeper.application import main
 
-raise SystemExit(main())
+    raise SystemExit(main())

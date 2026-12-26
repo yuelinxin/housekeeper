@@ -21,8 +21,10 @@ from housekeeper.installations import (
     source_order,
 )
 from housekeeper.models import ManagementError
-from housekeeper.ui.activity import ActivityProgress, StatusSpinner, spinner
+from housekeeper.ui.activity import ActivityProgress, RequestTimeout, StatusSpinner, spinner
+from housekeeper.ui.details import AppHeader, details_body
 from housekeeper.ui.icons import icon_image, set_icon
+from housekeeper.ui.screenshots import ScreenshotGallery
 
 
 def sidebar_header(window, header):
@@ -48,23 +50,6 @@ def list_body():
         margin_bottom=12,
     )
     return Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, child=box), box
-
-
-def details_body():
-    """The app details page's clamped column, so both kinds of details pages align."""
-    box = Gtk.Box(
-        orientation=Gtk.Orientation.VERTICAL,
-        spacing=24,
-        margin_top=28,
-        margin_bottom=32,
-        margin_start=24,
-        margin_end=24,
-    )
-    scroll = Gtk.ScrolledWindow(
-        hscrollbar_policy=Gtk.PolicyType.NEVER,
-        child=Adw.Clamp(maximum_size=720, tightening_threshold=500, child=box),
-    )
-    return scroll, box
 
 
 def choose_file(window, title, filter_name, extensions, chosen, failed):
@@ -110,15 +95,22 @@ class InstallPage(Adw.NavigationPage):
         self.serial = 0
         self.query = ""
         self.order = []
-        self.pending = []
+        self.searching = False
         self.found = {}
         self.errors = {}
+        self.app_rows = {}
+        self.package_choices = ()
         self.packages_expanded = False
         toolbar = Adw.ToolbarView()
         self.set_child(toolbar)
         header = Adw.HeaderBar(show_back_button=False)
         sidebar_header(window, header)
         toolbar.add_top_bar(header)
+        self.request_timeout = RequestTimeout(toolbar, window.settings, self.interrupt_search)
+        self.request_timeout.banner.set_button_label(_("Retry"))
+        self.request_timeout.banner.connect(
+            "button-clicked", lambda _b: self._query_changed(self.search)
+        )
         # Searching is what this page is for, so typing can start as soon as it shows,
         # including on return from an install page.
         self.connect("shown", lambda _page: self.search.grab_focus())
@@ -159,6 +151,7 @@ class InstallPage(Adw.NavigationPage):
         content.append(self.website_list)
         self.results = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, visible=False)
         self.results.add_css_class("boxed-list")
+        self.results.set_sort_func(lambda a, b: a.rank - b.rank)
         self.results.connect("row-activated", lambda _l, row: self.open_choice(row.choice))
         content.append(self.results)
         self.packages = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, visible=False)
@@ -203,10 +196,18 @@ class InstallPage(Adw.NavigationPage):
 
     def _stop_search(self):
         self.serial += 1
+        self.request_timeout.stop()
         if self.timer:
             GLib.source_remove(self.timer)
             self.timer = 0
         self.owner.service.cancel_install_search()
+
+    def interrupt_search(self):
+        """Keep results already shown when an operation takes over from a search."""
+        if self.searching:
+            self._stop_search()
+            self.searching = False
+            self._render()
 
     def close(self):
         self.closed = True
@@ -239,6 +240,11 @@ class InstallPage(Adw.NavigationPage):
                 _("Search for an app, enter a website, or open or drop a downloaded file."),
             ),
             "searching": (_("Searching for Apps"), None, ""),
+            "timeout": (
+                _("Search Cancelled"),
+                "housekeeper-dialog-warning-symbolic",
+                _("Check your connection and try again."),
+            ),
             "empty": (
                 _("No Results Found"),
                 "housekeeper-edit-find-symbolic",
@@ -255,9 +261,10 @@ class InstallPage(Adw.NavigationPage):
 
     def _query_changed(self, entry):
         self._stop_search()
+        self.request_timeout.clear()
         text = entry.get_text().strip()
         self.query = text
-        self.found, self.errors, self.pending = {}, {}, []
+        self.found, self.errors = {}, {}
         website = looks_like_website(text)
         self.website_list.set_visible(website)
         if website:
@@ -266,46 +273,41 @@ class InstallPage(Adw.NavigationPage):
             query = search_query(text)
         except ManagementError:
             query = None
-        if query is not None:
+        self.searching = query is not None
+        if self.searching:
             self.order = self.search_sources()
-            self.pending = list(self.order)
         self._render()
         if query is None:
             return
         serial = self.serial
 
         def found(source, candidates, error):
-            if self.closed or serial != self.serial:
+            if self.closed or serial != self.serial or not self.searching:
                 return
-            if source in self.pending:
-                self.pending.remove(source)
-            self.found[source] = candidates
-            if error:
+            if error is not None:
                 self.errors[source] = error
+            elif self.found.get(source) == candidates:
+                return
+            else:
+                self.found[source] = candidates
+            self.request_timeout.reset()
             self._render()
 
-        def finished():
+        def finished(failure=""):
             if not self.closed and serial == self.serial:
-                self.pending = []
-                self._render()
-
-        def failed(error):
-            if not self.closed and serial == self.serial:
-                self.pending = []
-                self._render(failure=error)
+                self.request_timeout.stop()
+                self.searching = False
+                self._render(failure=failure)
 
         def search():
             self.timer = 0
-            self.owner.service.search_apps(text, self.order, found, finished, failed)
+            self.request_timeout.reset()
+            self.owner.service.search_apps(text, self.order, found, finished, finished)
             return GLib.SOURCE_REMOVE
 
-        self.timer = GLib.timeout_add(400, search)
+        self.timer = GLib.timeout_add(200, search)
 
     def _render(self, failure=""):
-        while row := self.results.get_first_child():
-            self.results.remove(row)
-        while row := self.packages.get_first_child():
-            self.packages.remove(row)
         # Sources list installed copies; the inventory also knows those, e.g. Snap's.
         found = {
             source: tuple(
@@ -315,38 +317,43 @@ class InstallPage(Adw.NavigationPage):
             for source, candidates in self.found.items()
         }
         choices = group_candidates(self.query, found, self.order)
-        apps = [choice for choice in choices if choice.is_app]
-        packages = [choice for choice in choices if not choice.is_app]
-        for choice in apps:
-            self.results.append(self._result_row(choice))
+        apps = {app_key(c.best): c for c in choices if c.is_app}
+        # Keep focus and in-progress clicks on their original app as more sources arrive.
+        for key in self.app_rows.keys() - apps.keys():
+            self.results.remove(self.app_rows.pop(key))
+        for rank, (key, choice) in enumerate(apps.items()):
+            row = self.app_rows.get(key)
+            if row is None:
+                self.app_rows[key] = row = self._result_row(choice)
+                row.rank = rank
+                self.results.append(row)
+            else:
+                row.rank = rank
+                if row.choice != choice:
+                    details = self.owner.navigation.get_visible_page()
+                    if isinstance(details, InstallDetailsPage) and details.choice is row.choice:
+                        details.update_sources(choice)
+                    self._update_result_row(row, choice)
+        self.results.invalidate_sort()
         self.results.set_visible(bool(apps))
-        if packages:
-            expander = Adw.ExpanderRow(
-                title=_("More Packages"),
-                subtitle=_("Packages without an app listing, such as tools and libraries"),
-                expanded=self.packages_expanded,
-            )
-            expander.connect(
-                "notify::expanded",
-                lambda row, _p: setattr(self, "packages_expanded", row.get_expanded()),
-            )
-            for choice in packages:
-                row = self._result_row(choice)
-                row.connect("activated", lambda r: self.open_choice(r.choice))
-                expander.add_row(row)
-            self.packages.append(expander)
-        self.packages.set_visible(bool(packages))
+        packages = tuple(c for c in choices if not c.is_app)
+        if packages != self.package_choices:
+            self.package_choices = packages
+            self._render_packages(packages)
         sources = self.owner.sources
         shown = bool(choices) or self.website_list.get_visible()
-        searching = bool(self.pending)
+        searching = self.searching
         self.progress.set_visible(searching and shown)
         failed = [sources[source][0] for source in self.order if source in self.errors]
         self.notice.set_visible(bool(failed) and bool(choices))
         self.notice.set_label(_("Could not search: %s") % ", ".join(failed))
         self.notice.set_tooltip_text("\n".join(self.errors.values()) or None)
-        if failure or (failed and not choices and not searching and not shown):
+        if self.request_timeout.timed_out and not shown:
+            self._show_placeholder("timeout")
+        elif failure or (failed and not choices and not searching and not shown):
             self._show_placeholder("error", failure or "\n".join(self.errors.values()))
         elif shown:
+            self.spinner.set_active(False)
             self.placeholder.set_visible(False)
         elif searching:
             self._show_placeholder("searching")
@@ -355,35 +362,58 @@ class InstallPage(Adw.NavigationPage):
         else:
             self._show_placeholder("idle")
 
-    def _result_row(self, choice):
-        row = Adw.ActionRow(
-            title=GLib.markup_escape_text(choice.title),
-            subtitle=GLib.markup_escape_text(choice.summary),
-            activatable=True,
+    def _render_packages(self, packages):
+        if old := self.packages.get_first_child():
+            self.packages.remove(old)
+        self.packages.set_visible(bool(packages))
+        if not packages:
+            return
+        expander = Adw.ExpanderRow(
+            title=_("More Packages"),
+            subtitle=_("Packages without an app listing, such as tools and libraries"),
+            expanded=self.packages_expanded,
         )
+        expander.connect(
+            "notify::expanded",
+            lambda row, _p: setattr(self, "packages_expanded", row.get_expanded()),
+        )
+        for choice in packages:
+            row = self._result_row(choice)
+            row.connect("activated", lambda r: self.open_choice(r.choice))
+            expander.add_row(row)
+        self.packages.append(expander)
+
+    def _result_row(self, choice):
+        row = Adw.ActionRow(activatable=True)
         row.add_css_class("install-result")
         row.set_title_lines(1)
         row.set_subtitle_lines(2)
-        if choice.icon:
-            icon = Gtk.Image.new_from_file(choice.icon)
-        else:
-            icon = Gtk.Image(
-                icon_name="application-x-executable" if choice.is_app else "package-x-generic"
-            )
-        icon.set_pixel_size(40)
-        row.add_prefix(icon)
-        if choice.installed:
-            installed = Gtk.Label(label=_("Installed"), valign=Gtk.Align.CENTER)
-            installed.add_css_class("installed-badge")
-            row.add_suffix(installed)
-        names = dict.fromkeys(self.owner.sources[o.source][0] for o in choice.options)
-        badge = Gtk.Label(label=" · ".join(names), valign=Gtk.Align.CENTER)
-        badge.add_css_class("dim-label")
-        badge.add_css_class("caption")
-        row.add_suffix(badge)
+        row.app_icon = Gtk.Image(pixel_size=40)
+        row.add_prefix(row.app_icon)
+        row.installed = Gtk.Label(label=_("Installed"), valign=Gtk.Align.CENTER)
+        row.installed.add_css_class("installed-badge")
+        row.add_suffix(row.installed)
+        row.sources = Gtk.Label(valign=Gtk.Align.CENTER)
+        row.sources.add_css_class("dim-label")
+        row.sources.add_css_class("caption")
+        row.add_suffix(row.sources)
         row.add_suffix(Gtk.Image(icon_name="housekeeper-go-next-symbolic"))
-        row.choice = choice
+        self._update_result_row(row, choice)
         return row
+
+    def _update_result_row(self, row, choice):
+        row.set_title(GLib.markup_escape_text(choice.title))
+        row.set_subtitle(GLib.markup_escape_text(choice.summary))
+        if choice.icon:
+            row.app_icon.set_from_file(choice.icon)
+        else:
+            row.app_icon.set_from_icon_name(
+                "application-x-executable" if choice.is_app else "package-x-generic"
+            )
+        row.installed.set_visible(choice.installed)
+        names = dict.fromkeys(self.owner.sources[o.source][0] for o in choice.options)
+        row.sources.set_label(" · ".join(names))
+        row.choice = choice
 
     def installed_app(self, candidate):
         """The inventory's app for an installed search result, or None."""
@@ -456,6 +486,58 @@ class InstallPage(Adw.NavigationPage):
         )
 
 
+class InstallSizeRow(Adw.ActionRow):
+    """Show one source's size, ignoring late replies after a switch or navigation."""
+
+    def __init__(self, settings):
+        super().__init__(title=_("Estimated Installed Size"))
+        self.set_subtitle_selectable(True)
+        self.set_tooltip_text(
+            _("Space for the app itself, excluding dependencies, shared runtimes and user data.")
+        )
+        self.settings = settings
+        self.target = None
+        self.cancel = None
+        self.timer = 0
+        self.connect("unrealize", lambda row: row.stop())
+
+    def stop(self):
+        if self.cancel is not None:
+            self.set_size(None)
+
+    def set_size(self, size, *, target=None):
+        if self.timer:
+            GLib.source_remove(self.timer)
+            self.timer = 0
+        if self.cancel is not None:
+            self.cancel.cancel()
+            self.cancel = None
+        self.target = target
+        self.set_subtitle(GLib.format_size(size) if size is not None else _("Unknown"))
+
+    def lookup(self, target, load):
+        if self.target == target:
+            return
+        self.stop()
+        self.target = target
+        cancel = self.cancel = Gio.Cancellable()
+        self.set_subtitle(_("Calculating…"))
+
+        def done(size):
+            if self.cancel is cancel:
+                self.cancel = None
+                # More search batches can refresh the same selection.
+                self.set_size(size, target=target)
+
+        def expire():
+            self.timer = 0
+            self.stop()
+            return GLib.SOURCE_REMOVE
+
+        self.timer = GLib.timeout_add_seconds(self.settings.get_int("request-timeout"), expire)
+        load(target, cancel, done)
+
+
 class InstallDetailsPage(Adw.NavigationPage):
     """Confirms one installation: where it comes from, its options and Install."""
 
@@ -471,25 +553,24 @@ class InstallDetailsPage(Adw.NavigationPage):
         toolbar = Adw.ToolbarView()
         self.set_child(toolbar)
         toolbar.add_top_bar(Adw.HeaderBar())
-        scroll, content = details_body()
+        self.request_timeout = RequestTimeout(
+            toolbar, self.owner.settings, self.owner._request_timed_out
+        )
+        header = AppHeader("application-x-executable")
+        scroll, content = details_body(header)
         toolbar.set_content(scroll)
-        # Laid out like an installed app's details: a centred header with the action,
-        # then anything to heed before acting, then the details.
-        hero = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, halign=Gtk.Align.CENTER)
-        self.icon_preview = icon_image("application-x-executable", 96)
-        self.icon_preview.set_halign(Gtk.Align.CENTER)
-        hero.append(self.icon_preview)
-        self.heading = Gtk.Label(wrap=True, justify=Gtk.Justification.CENTER)
-        self.heading.add_css_class("title-1")
-        hero.append(self.heading)
-        self.summary = Gtk.Label(wrap=True, justify=Gtk.Justification.CENTER, max_width_chars=60)
-        self.summary.add_css_class("dim-label")
-        hero.append(self.summary)
-        self.install_button = Gtk.Button(label=_("Install"), halign=Gtk.Align.CENTER)
-        self.install_button.add_css_class("pill")
+        self.icon_preview = header.icon
+        self.heading = header.heading
+        self.summary = header.summary
+        self.install_button = header.add_button(_("Install"), split=kind == "app")
+        if kind == "app":
+            self._build_source_menu()
+        else:
+            self.install_button.connect("clicked", self._install)
+        self.install_button.bind_property(
+            "label", self.install_button, "tooltip-text", GObject.BindingFlags.SYNC_CREATE
+        )
         self.install_button.add_css_class("suggested-action")
-        self.install_button.connect("clicked", self._install)
-        hero.append(self.install_button)
         # The install started here takes the button's place until it finishes.
         self.activity_id = None
         self.progress = ActivityProgress(
@@ -497,14 +578,9 @@ class InstallDetailsPage(Adw.NavigationPage):
             self.owner.cancel_operation,
             lambda activity: activity.id == self.activity_id,
             self,
-            width_request=280,
+            inline=True,
         )
-        self.progress.connect(
-            "notify::visible",
-            lambda progress, _p: self.install_button.set_visible(not progress.get_visible()),
-        )
-        hero.append(self.progress)
-        content.append(hero)
+        header.add_install_progress(self.progress, self.install_button)
         self.status = Gtk.Label(wrap=True, justify=Gtk.Justification.CENTER, visible=False)
         self.status.add_css_class("error")
         self.status.connect(
@@ -522,6 +598,37 @@ class InstallDetailsPage(Adw.NavigationPage):
             "file": self._build_file,
         }[kind](value)
 
+    def _build_source_menu(self):
+        # Disable only the main action for externally managed or installed packages.
+        # The arrow must still allow inspecting and switching sources.
+        actions = Gio.SimpleActionGroup()
+        self.install_action = Gio.SimpleAction.new("confirm", None)
+        self.install_action.connect("activate", self._install)
+        actions.add_action(self.install_action)
+        self.source_action = Gio.SimpleAction.new_stateful(
+            "source", GLib.VariantType.new("u"), GLib.Variant.new_uint32(0)
+        )
+        self.source_action.connect("change-state", self._select_source)
+        actions.add_action(self.source_action)
+        button = self.install_button
+        button.insert_action_group("install", actions)
+        button.set_action_name("install.confirm")
+        button.set_can_shrink(True)
+        self.source_menu = Gio.Menu()
+        menu = Gio.Menu()
+        menu.append_section(_("Install From"), self.source_menu)
+        button.set_menu_model(menu)
+        popover = button.get_popover()
+        popover.set_halign(Gtk.Align.END)
+        # Shift the menu by half the arrow's width so its base clears the rounded corner.
+        popover.set_offset(-12 if popover.get_direction() == Gtk.TextDirection.RTL else 12, 0)
+
+    def _select_source(self, action, state):
+        if state.get_uint32() >= len(self.choice.options) or not self.install_button.get_visible():
+            return
+        action.set_state(state)
+        self._option_changed()
+
     def _option_label(self, candidate):
         if candidate.source == "snap":
             label = candidate.origin or _("Snap Store")
@@ -531,7 +638,22 @@ class InstallDetailsPage(Adw.NavigationPage):
         return _("%s (Installed)") % label if candidate.installed else label
 
     def _build_app(self, _value):
-        choice = self.choice
+        self.gallery = None
+        self.connect("notify::root", self._sync_gallery)
+        self._add_package_rows()
+        self._show_choice(self.choice, 0)
+        # The installed app may have been removed from its page meanwhile.
+        self.connect("shown", lambda _page: self._option_changed())
+
+    def update_sources(self, choice):
+        """Offer late matches without switching the package under review."""
+        selected = self.candidate
+        if selected not in choice.options:
+            return
+        self._show_choice(choice, choice.options.index(selected))
+
+    def _show_choice(self, choice, index):
+        self.choice = choice
         self.set_title(choice.title)
         self.heading.set_label(choice.title)
         self.summary.set_label(choice.summary)
@@ -539,46 +661,63 @@ class InstallDetailsPage(Adw.NavigationPage):
             self.icon_preview,
             choice.icon or ("application-x-executable" if choice.is_app else "package-x-generic"),
         )
-        labels = [self._option_label(option) for option in choice.options]
-        if len(choice.options) > 1:
-            self.source_row = Adw.ComboRow(
-                title=_("Install From"), model=Gtk.StringList.new(labels)
-            )
-            self.source_row.connect("notify::selected", lambda *_: self._option_changed())
-        else:
-            self.source_row = Adw.ActionRow(
-                title=_("Install From"), subtitle=GLib.markup_escape_text(labels[0])
-            )
-        self.group.add(self.source_row)
-        self.details_row = Adw.ActionRow(title=_("Package"))
-        self.details_row.set_subtitle_selectable(True)
-        self.group.add(self.details_row)
+        self.source_menu.remove_all()
+        self.source_action.set_state(GLib.Variant.new_uint32(index))
+        for position, option in enumerate(choice.options):
+            # Menu labels use underscores for mnemonic keys. Repository IDs are literal.
+            item = Gio.MenuItem.new(self._option_label(option).replace("_", "__"), None)
+            item.set_action_and_target_value("install.source", GLib.Variant.new_uint32(position))
+            self.source_menu.append_item(item)
         self._option_changed()
-        # The installed app may have been removed from its page meanwhile.
-        self.connect("shown", lambda _page: self._option_changed())
+
+    def _sync_gallery(self, *_args):
+        # Keep the previews while navigating to an installed copy and back, and
+        # release the entire carousel when the install page leaves the window.
+        content = self.group.get_parent()
+        if self.get_root() is None:
+            if self.gallery:
+                content.remove(self.gallery)
+                self.gallery = None
+        elif self.gallery is None and self.candidate.screenshots:
+            self.gallery = ScreenshotGallery(self.owner.service)
+            content.insert_child_after(self.gallery, self.warning)
+        if self.gallery:
+            self.gallery.set_screenshots(self.candidate.screenshots)
 
     @property
     def candidate(self):
         if self.kind != "app":
             return None
-        index = self.source_row.get_selected() if len(self.choice.options) > 1 else 0
-        return self.choice.options[index]
+        return self.choice.options[self.source_action.get_state().get_uint32()]
 
     def _option_changed(self):
         candidate = self.candidate
+        self.install_button.set_dropdown_tooltip(
+            GLib.markup_escape_text(_("Install From") + "\n" + self._option_label(candidate))
+        )
+        self._sync_gallery()
         snap = candidate.source == "snap"
+        app = self.page.installed_app(candidate) if candidate.installed else None
+        version = app.version if app and app.version else candidate.version
         if candidate.source in {"snap", "flatpak"}:
             package = candidate.target
         else:
             # A PackageKit ID reads "name;version;arch;repository".
-            name, version, arch, *_rest = [*candidate.target.split(";"), "", "", ""]
-            package = " · ".join(v for v in (f"{name} {version}".strip(), arch) if v)
-        self.details_row.set_subtitle(GLib.markup_escape_text(package))
+            name, package_version, arch, *_rest = [*candidate.target.split(";"), "", "", ""]
+            package = " · ".join(v for v in (name, arch) if v)
+            version = version or package_version
+        self._set_package_rows(package, candidate.developer, version, candidate.publisher)
+        size = (
+            app.software_size if app and app.software_size is not None else candidate.installed_size
+        )
+        if size is None and candidate.source not in {"flatpak", "snap"}:
+            self.size_row.lookup(candidate, self.owner.service.load_package_size)
+        else:
+            self.size_row.set_size(size)
         if candidate.installed:
             # An installed copy is managed from its app page, not installed again.
-            app = self.page.installed_app(candidate)
             self.install_button.set_label(_("View Details") if app else _("Installed"))
-            self.install_button.set_sensitive(app is not None)
+            self.install_action.set_enabled(app is not None)
             self.install_button.remove_css_class("suggested-action")
             others = any(not option.installed for option in self.choice.options)
             self.group.set_description(
@@ -589,7 +728,7 @@ class InstallDetailsPage(Adw.NavigationPage):
             return
         if candidate.source == "pacman":
             self.install_button.set_label(_("Use System Package Manager"))
-            self.install_button.set_sensitive(False)
+            self.install_action.set_enabled(False)
             self.install_button.remove_css_class("suggested-action")
             self.group.set_description(
                 _(
@@ -600,7 +739,7 @@ class InstallDetailsPage(Adw.NavigationPage):
             )
             return
         self.install_button.set_label(_("Open in Snap Store") if snap else _("Install"))
-        self.install_button.set_sensitive(True)
+        self.install_action.set_enabled(True)
         self.install_button.add_css_class("suggested-action")
         self.group.set_description(
             _("Installation continues in the Snap Store.")
@@ -651,6 +790,8 @@ class InstallDetailsPage(Adw.NavigationPage):
         self.file_row.add_suffix(self.file_button)
         self.file_row.set_activatable_widget(self.file_button)
         self.group.add(self.file_row)
+        self.size_row = InstallSizeRow(self.owner.settings)
+        self.group.add(self.size_row)
         self.name = self._entry(_("Name"))
         self.name.connect("changed", self._appimage_changed)
         self.name.connect("entry-activated", self._install)
@@ -668,6 +809,7 @@ class InstallDetailsPage(Adw.NavigationPage):
         self.file = path
         self.file_row.set_subtitle(GLib.markup_escape_text(Path(path).name))
         self.file_row.set_tooltip_text(path)
+        self.size_row.lookup(path, self.owner.service.load_appimage_size)
         self.summary.set_label(Path(path).name)
         self.name.set_text(appimage_name(path))
         self.status.set_label("")
@@ -690,12 +832,31 @@ class InstallDetailsPage(Adw.NavigationPage):
         self.group.add(row)
         return row
 
-    def _row(self, title, value, tooltip=None):
+    def _row(self, title, value="", tooltip=None):
         row = Adw.ActionRow(title=title, subtitle=GLib.markup_escape_text(value))
         row.set_subtitle_selectable(True)
         row.set_tooltip_text(tooltip)
         self.group.add(row)
         return row
+
+    def _add_package_rows(self):
+        self.developer_row = self._row(_("Developer"))
+        self.version_row = self._row(_("Version"))
+        self.size_row = InstallSizeRow(self.owner.settings)
+        self.group.add(self.size_row)
+        self.details_row = self._row(_("Package"))
+
+    def _set_package_rows(self, package, developer, version, publisher=""):
+        self.developer_row.set_title(
+            _("Publisher") if publisher and not developer else _("Developer")
+        )
+        for row, value in (
+            (self.developer_row, developer or publisher),
+            (self.version_row, version),
+            (self.details_row, package),
+        ):
+            row.set_subtitle(GLib.markup_escape_text(value))
+            row.set_visible(bool(value))
 
     def _build_file(self, path):
         name = Path(path).name
@@ -715,6 +876,7 @@ class InstallDetailsPage(Adw.NavigationPage):
             self.status.set_label(error)
             self.install_button.set_visible(False)
 
+        self.page.interrupt_search()
         self.owner.service.inspect_install_file(path, self._file_ready, failed)
 
     def _file_ready(self, package):
@@ -728,8 +890,8 @@ class InstallDetailsPage(Adw.NavigationPage):
         self.summary.set_label(package.summary)
         if package.icon:
             try:
-                self.icon_preview.set_from_paintable(
-                    Gdk.Texture.new_from_bytes(GLib.Bytes.new(package.icon))
+                set_icon(
+                    self.icon_preview, Gdk.Texture.new_from_bytes(GLib.Bytes.new(package.icon))
                 )
             except GLib.Error:
                 set_icon(self.icon_preview, "application-x-executable")
@@ -743,7 +905,10 @@ class InstallDetailsPage(Adw.NavigationPage):
             "flatpak-bundle": _("Flatpak bundle"),
         }.get(package.kind, _("%s package file") % native)
         self._row(_("Source"), source)
-        self._row(_("Package"), " · ".join(v for v in (package.name, package.version) if v))
+        self._add_package_rows()
+        label = " · ".join(v for v in (package.name, package.arch, package.branch) if v)
+        self._set_package_rows(label, package.developer, package.version)
+        self.size_row.set_size(package.installed_size)
         self._row(_("File"), Path(package.path).name, package.path)
         if flatpak:
             self.target_row = self._choice_row(
@@ -941,8 +1106,14 @@ class InstallDetailsPage(Adw.NavigationPage):
             request = InstallRequest(candidate.source, candidate=candidate)
         if not self.owner._begin_operation(None, "install", subject=self.heading.get_label()):
             return
+        if self.kind in {"app", "appimage"}:
+            self.size_row.stop()
+        self.page.interrupt_search()
         self.activity_id = self.owner.activity_id
-        self.owner._start_task(_("Installing %s") % self.heading.get_label())
+        self.owner._start_task(
+            _("Installing %s") % self.heading.get_label(),
+            request_timeout=self.request_timeout if self.kind != "appimage" else None,
+        )
         self.owner.service.install(
             request,
             self.owner._guard(self.owner._progress),

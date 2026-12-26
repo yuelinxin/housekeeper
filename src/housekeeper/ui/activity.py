@@ -16,6 +16,55 @@ OUTCOME_ICONS = {
 }
 
 
+class RequestTimeout:
+    """Cancel an idle request once and keep its warning until the next attempt."""
+
+    def __init__(self, toolbar, settings, cancel):
+        self.settings = settings
+        self.cancel = cancel
+        self.banner = Adw.Banner(title=_("Request timed out."))
+        self.banner.add_css_class("request-timeout")
+        toolbar.add_top_bar(self.banner)
+        self.timer = 0
+        self.last_progress = None
+
+    @property
+    def timed_out(self):
+        return self.banner.get_revealed()
+
+    def clear(self):
+        self.stop()
+        self.banner.set_revealed(False)
+
+    def reset(self, progress=None):
+        if self.timed_out:
+            return
+        # Package managers can repeat the same status without transferring data.
+        if progress is not None:
+            if progress == self.last_progress:
+                return
+            self.last_progress = progress
+        # A row advancing must not make a repeated overall status look new.
+        self._remove_timer()
+        seconds = self.settings.get_int("request-timeout")
+        self.timer = GLib.timeout_add(seconds * 1000, self._expire)
+
+    def _expire(self):
+        self.timer = 0
+        self.banner.set_revealed(True)
+        self.cancel()
+        return GLib.SOURCE_REMOVE
+
+    def stop(self):
+        self.last_progress = None
+        self._remove_timer()
+
+    def _remove_timer(self):
+        if self.timer:
+            GLib.source_remove(self.timer)
+            self.timer = 0
+
+
 class ProgressBar(Gtk.ProgressBar):
     """Shows a fraction, or pulses by itself while there is none to show."""
 
@@ -24,8 +73,8 @@ class ProgressBar(Gtk.ProgressBar):
         self.tick = 0
         self.pulsed = 0
 
-    def show_fraction(self, fraction):
-        if fraction is None:
+    def show_fraction(self, fraction, *, paused=False):
+        if fraction is None and not paused:
             # Tick callbacks run only while the bar is on screen.
             if not self.tick:
                 self.tick = self.add_tick_callback(self._pulse)
@@ -33,7 +82,7 @@ class ProgressBar(Gtk.ProgressBar):
         if self.tick:
             self.remove_tick_callback(self.tick)
             self.tick = 0
-        self.set_fraction(fraction)
+        self.set_fraction(fraction if fraction is not None else 0)
 
     def _pulse(self, _bar, clock):
         now = clock.get_frame_time()
@@ -149,15 +198,20 @@ class ActivityButton(Gtk.MenuButton):
         if structural:
             self._render()
             return
+        self._sync_icon()
         for activity in self.log.running:
             if activity.id in self.rows:
                 self._fill(self.rows[activity.id], activity)
 
+    def _sync_icon(self):
+        spinning = any(not activity.timed_out for activity in self.log.running)
+        if spinning != (self.get_child() is self.spinner):
+            self.set_child(self.spinner if spinning else self.icon)
+
     def _render(self):
         log = self.log
         busy = bool(log.running)
-        if busy != (self.get_child() is self.spinner):
-            self.set_child(self.spinner if busy else self.icon)
+        self._sync_icon()
         label = _("Activity, in progress") if busy else _("Activity")
         self.update_property([Gtk.AccessibleProperty.LABEL], [label])
         self.running.remove_all()
@@ -204,7 +258,7 @@ class ActivityButton(Gtk.MenuButton):
         row.title.set_label(activity.title)
         row.detail.set_label(activity.detail)
         row.detail.set_visible(bool(activity.detail))
-        row.bar.show_fraction(activity.fraction)
+        row.bar.show_fraction(activity.fraction, paused=activity.timed_out)
         # Unavailable phases dim the button rather than hide it, so it does not flash.
         row.cancel.set_sensitive(activity.cancellable)
 
@@ -259,24 +313,33 @@ def cancel_pill(cancel):
 class ActivityProgress(Gtk.Box):
     """A progress bar for the running activity a page started; it never blocks the page."""
 
-    def __init__(self, log, cancel, match, page, **kwargs):
-        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=12, visible=False, **kwargs)
-        # The Updates page's bar, so progress looks the same wherever it shows.
-        # Narrower than the message under it, about as wide as the buttons it replaces.
-        self.bar = ProgressBar(margin_top=12, width_request=200, halign=Gtk.Align.CENTER)
+    def __init__(self, log, cancel, match, page, *, inline=False):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8, visible=False)
+        self.bar = ProgressBar()
         self.bar.add_css_class("update-progress")
-        self.append(self.bar)
-        # Long messages are cut short instead of widening the page.
+        # The message must never widen the header as the download size changes.
         self.label = Gtk.Label(ellipsize=Pango.EllipsizeMode.END, max_width_chars=1)
         self.label.add_css_class("dim-label")
-        self.append(self.label)
         self.cancel = cancel_pill(cancel)
-        self.append(self.cancel)
+        if inline:
+            # The header puts Cancel in the action slot beside the app name.
+            self.label.set_xalign(0)
+            self.label.set_wrap(True)
+            self.label.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            self.label.set_lines(2)
+            self.append(self.label)
+            self.append(self.bar)
+        else:
+            self.label.set_xalign(1)
+            self.cancel.set_halign(Gtk.Align.END)
+            self.append(self.bar)
+            self.append(self.label)
+            self.append(self.cancel)
         self.follower = ActivityFollower(log, match, page, self._show)
 
     def _show(self, activity):
         if activity is not None:
-            self.bar.show_fraction(activity.fraction)
+            self.bar.show_fraction(activity.fraction, paused=activity.timed_out)
             self.bar.update_property([Gtk.AccessibleProperty.LABEL], [activity.title])
             self.label.set_label(activity.detail or activity.title)
             self.label.set_tooltip_text(activity.title)

@@ -244,6 +244,7 @@ class SoftwareSourcesPage(Adw.PreferencesPage):
             self.owner.updates_page.invalidate()
             self.reload(str(error))
 
+        self.owner.install_page.interrupt_search()
         self.owner.service.change_software_source(source, enabled, complete, failed)
 
     def import_file(self, path):

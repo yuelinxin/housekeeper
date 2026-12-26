@@ -24,6 +24,7 @@ from housekeeper.appimage_format import appimage_format
 from housekeeper.appimage_identity import read_appimage_identity
 from housekeeper.i18n import _
 from housekeeper.models import ManagementError, OperationCancelled, OperationResult, Outcome
+from housekeeper.screenshots import Screenshot
 from housekeeper.web_identity import (
     checked_http_url,
     launch_args,
@@ -51,6 +52,13 @@ class InstallCandidate:
     origin: str = ""
     # Search lists installed copies too, marked so they are shown rather than offered.
     installed: bool = False
+    screenshots: tuple[Screenshot, ...] = ()
+    developer: str = ""
+    version: str = ""
+    # A store publisher may be someone other than the app's developer.
+    publisher: str = ""
+    # The app itself, excluding downloads, shared dependencies and user data.
+    installed_size: int | None = None
 
 
 # Installable files by extension. A .flatpakrepo adds a source rather than an app.
@@ -113,6 +121,10 @@ class LocalPackage:
     fingerprint: tuple = ()
     # The exact reviewed bytes of a small file such as a .flatpakref.
     data: bytes = b""
+    developer: str = ""
+    arch: str = ""
+    branch: str = ""
+    installed_size: int | None = None
 
 
 @dataclass(frozen=True)
@@ -342,16 +354,16 @@ class Installer:
         if self.cancel.is_cancelled():
             raise OperationCancelled(_("Installation was cancelled."))
 
-    def search(self, source, query):
+    def search(self, source, query, partial=None):
         from housekeeper.providers.install import search_flatpak, search_packages, search_snaps
 
         self.check_cancelled()
         query = search_query(query)
         if source == "flatpak":
-            return search_flatpak(self, query)
+            return search_flatpak(self, query, partial)
         if source == "snap":
             return search_snaps(self, query)
-        return search_packages(self, source, query)
+        return search_packages(self, source, query, partial)
 
     def inspect(self, path):
         """Read what a package or Flatpak file would install, without installing it."""
@@ -490,6 +502,7 @@ class Installer:
         progress(_("Copying AppImage"), None, True)
 
         def copy(output):
+            self.check_cancelled()
             descriptor = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             with os.fdopen(descriptor, "rb") as stream:
                 info = os.fstat(stream.fileno())
@@ -502,6 +515,7 @@ class Installer:
                     digest.update(chunk)
                     copied += len(chunk)
                     progress(_("Copying AppImage"), min(copied / max(info.st_size, 1), 1), True)
+                    self.check_cancelled()
 
         def publish(staged):
             if not appimage_format(staged):
@@ -515,7 +529,7 @@ class Installer:
                 raise ManagementError(_("This AppImage has already been added.")) from None
             try:
                 # Ownership of the installed copy then belongs to its launcher.
-                identity = read_appimage_identity(destination)
+                identity = read_appimage_identity(destination, self.cancel)
                 self.check_cancelled()
                 if identity:
                     from housekeeper.discovery import application_roots

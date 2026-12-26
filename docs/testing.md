@@ -9,6 +9,23 @@ updates and rollback. Theme settings are injected; no host preferences change.
 `test_appimage_identity.py` builds temporary SquashFS fixtures when `squashfs-tools`
 is available and checks embedded identity import, collisions, old-launcher repair,
 ambiguous metadata and bounded reads. Fixture AppImages are never executed.
+A stalled metadata reader exercises cancellation, cleanup of the imported copy
+and preservation of the original file.
+
+`test_transfers.py` blocks a real loopback connection in an isolated download
+process. It checks that cancellation ends the read, leaves a simultaneous
+connection to the same destination and local IPC usable, and preserves partial
+results. It also cancels a web installation during a stalled HTTP response and
+checks that no launcher is published. Batch tests cover cancellation between a
+group download and the first preview. GTK smoke sends late progress messages
+after Cancel and checks that the progress bars stay still.
+
+GTK smoke triggers the inactivity timer during search, installation, update checks
+and update batches. It covers automatic cancellation, stopped spinners, retrying a
+search, preserving partial results, late responses and the configurable 30-second
+default. Batch tests verify that source percentages remain visible during checks
+and group downloads while overall progress stays unchanged. They also verify
+that a non-interruptible write can finish before the batch stops.
 
 `test_repositories.py` covers separate user/system Flatpak sources, partial backend
 failures, exact native repository IDs, stale configuration, cancellation, duplicate
@@ -35,20 +52,38 @@ libappstream fixture catalogue), the GUI-filtered name fallback, per-remote Flat
 AppStream catalogues (names, the largest cached icon, excluded addons, unlisted apps,
 installed apps marked and other remotes' copies of them left out, reuse until replaced), phrase queries (whole phrase for AppStream, longest word
 for name search), fuzzy package ranking,
-exact PackageKit IDs, trusted flags, and Flatpak scope/remote/ref preservation and
-partial results, and a runtime offered by several remotes. Service tests cover queued
-installation cancellation and obsolete
-search cancellation. Icon installation regressions cover both local app types,
+exact PackageKit IDs, trusted flags, Flatpak scope/remote/ref preservation and
+a runtime offered by several remotes. Tests check that installed catalogue matches
+arrive before the native fallback and that one Flatpak remote can report results
+before the next is queried. Service tests hold a search open while another source
+finishes and cover cancellation of queued installations and obsolete searches.
+Icon installation regressions cover both local app types,
 durable PNG copies, restoring defaults, duplicate launchers, invalid/oversized images
 and rollback, including removal of icons a failed or cancelled install added. GTK smoke checks icon selection, preview, reset, invalid images and
 file-picker callbacks arriving after the window closes. It also checks the Install Apps
-entry points, per-source results arriving in turn, stale search responses, merged
-sources and the Install From picker, the preferred-source order, website detection,
+entry points, batches arriving out of preference order, stale search responses,
+the progress indicator, and merged rows. It checks the Install button's source menu
+with one or more sources, including when the main action is disabled. New sources
+keep the selected package, and choosing a source does not start an installation.
+The details checks cover developer and publisher labels, version changes, missing
+fields, installed versions and keeping package architectures and Flatpak branches
+out of the version row.
+Size tests cover installed versus download bytes, exact PackageKit IDs, local
+files, unknown sizes and late replies after switching sources. GTK smoke checks
+the formatted estimate and the installed copy's inventory size.
+It also covers the preferred-source order, website detection,
 URL errors, automatic AppImage names, file drops and files opened with Housekeeper, the Snap Store handoff, installed
 results (badge, View Details opening the installed app over the install page and back,
 choosing another source, an installed package without an app), installation
 results and inventory refresh. Service tests cover a failing source not stopping the
 others, a rejected query failing once, and file reads that a newer search replaces.
+
+Screenshot tests use AppStream XML, Snap responses and local images. They cover
+default ordering, resolution selection, deduplication, HTTPS redirects, download
+limits, scaling and stale callbacks. GTK smoke checks the carousel, opening the
+selected screenshot in a larger window and switching between sources with multiple,
+single, broken or missing images. It saves `install-screenshots.png`.
+
 File installation tests cover type detection, `.flatpakref` review (signing key,
 suggested source, runtimes refused), installing the reviewed bytes, refusing a file
 changed after review, PackageKit local details, wrong-format packages, and requiring
@@ -287,8 +322,9 @@ investigation](startup-crash.md) for the original failure and mitigation.
 
 Update tests also cover candidate identity, dependency and repository changes,
 stale PackageKit inventory, update cancellation, Flatpak commit pinning, partial
-completion, and task submission failures. GTK smoke verifies the adjacent actions,
-stacked narrow layout, keyboard focus, current/cancelled checks, confirmation defaults,
+completion, and task submission failures. GTK smoke checks that the app icon,
+description and right-aligned actions share one row even in a narrow window.
+It also verifies keyboard focus, current/cancelled checks, confirmation defaults,
 stale callbacks, deferred refresh, and update progress. Its additional screenshots
 are `details-narrow.png` and `update-preview.png`.
 
@@ -296,13 +332,16 @@ are `details-narrow.png` and `update-preview.png`.
 Recent, outcome-less work dropped, the ten-result limit, Clear, relative times, page
 keys, cancellability and listener removal. GTK smoke checks the Activity button's
 spinner, live progress rows and their Cancel, a finished removal in Recent, a declined
-operation left out, and Clear. It checks in-page spinners without any new window: an
-install's replacing Install and a toast on success, an app's update check on its
-details page with a stable width under long messages, Cancel staying enabled across
+operation left out, and Clear. It checks that the install header keeps the icon,
+download status and right-aligned Cancel button vertically centered in wide and
+narrow windows. Cancelling restores the summary and Install button. Other checks
+cover the success toast, an app's update check on its details page with a stable
+width under long messages, Cancel staying enabled across
 backend phases and dimming once with "Cancelling…", and the Updates page's status
 spinner during a check and after cancelling. Its screenshots are
 `activity-button.png`, `activity-running.png`, `activity-recent.png`,
-`install-progress.png`, `page-progress.png` and `updates-checking.png`.
+`install-progress.png`, `install-progress-wide.png`, `page-progress.png` and
+`updates-checking.png`.
 
 ## Disposable Fedora environments
 

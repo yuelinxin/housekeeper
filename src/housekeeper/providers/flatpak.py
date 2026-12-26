@@ -418,6 +418,8 @@ class FlatpakProvider:
 
         from gi.repository import Gio
 
+        if self.cancel_requested:
+            raise OperationCancelled(_("The update operation was cancelled."))
         if os.geteuid() == 0:
             raise ManagementError(_("Run Housekeeper as a regular desktop user."))
         if app.metadata.get("app_id") == APP_ID:
@@ -431,7 +433,7 @@ class FlatpakProvider:
         fp = load_flatpak()
         self.cancel = Gio.Cancellable()
         if self.cancel_requested:
-            self.cancel.cancel()
+            raise OperationCancelled(_("The update operation was cancelled."))
         installations, warnings = configured_installations(fp)
         installation = next(
             (
@@ -690,6 +692,8 @@ class FlatpakProvider:
         self._update_policy(tx, installation, issues)
 
         def ready(transaction):
+            if self.cancel.is_cancelled():
+                return False
             try:
                 captured.append(self._update_plan(app, fp, installation, transaction))
             except Exception as error:
@@ -734,6 +738,8 @@ class FlatpakProvider:
 
         def ready(transaction):
             nonlocal accepted
+            if self.cancel.is_cancelled():
+                return False
             try:
                 fresh = self._update_plan(app, fp, installation, transaction)
                 if fresh.fingerprint != plan.fingerprint:
@@ -742,7 +748,7 @@ class FlatpakProvider:
                     )
             except Exception as error:
                 issues.append(str(error))
-            accepted = not issues
+            accepted = not issues and not self.cancel.is_cancelled()
             return accepted
 
         def started(_tx, _op, operation_progress):

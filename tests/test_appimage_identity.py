@@ -4,6 +4,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -14,12 +15,19 @@ from housekeeper.appearance import save_icon
 from housekeeper.appimage_identity import _read_command, read_appimage_identity
 from housekeeper.discovery import read_entry
 from housekeeper.installations import Installer, InstallRequest
+from housekeeper.models import OperationCancelled
 
 
 @pytest.fixture
-def appimage(tmp_path):
+def appimage(tmp_path, monkeypatch):
     if not shutil.which("mksquashfs") or not shutil.which("unsquashfs"):
         pytest.skip("squashfs-tools is optional")
+
+    # Isolate launcher lookups without hiding the system MIME database from GLib.
+    monkeypatch.setattr(
+        "housekeeper.discovery.application_roots",
+        lambda: [tmp_path / "data/applications", tmp_path / "system/applications"],
+    )
 
     def make(files=None):
         root = tmp_path / "AppDir"
@@ -57,7 +65,6 @@ def test_embedded_identity_survives_import_without_importing_commands(
     assert identity.wm_class == "ExampleApp"
     monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
-    monkeypatch.setenv("XDG_DATA_DIRS", str(tmp_path / "system"))
     result = Installer().install(InstallRequest("appimage", str(path)), lambda *_: None)
     info = Gio.DesktopAppInfo.new_from_filename(result.completed[0])
     assert result.completed[0].endswith("/org.example.App.desktop")
@@ -71,7 +78,6 @@ def test_existing_desktop_id_collision_falls_back_to_hashed_launcher(
     path = appimage()
     monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
-    monkeypatch.setenv("XDG_DATA_DIRS", str(tmp_path / "system"))
     existing = desktop(filename="org.example.App.desktop", root=tmp_path / "system/applications")
     before = existing.read_bytes()
     result = Installer().install(InstallRequest("appimage", str(path)), lambda *_: None)
@@ -84,7 +90,6 @@ def test_existing_desktop_id_collision_falls_back_to_hashed_launcher(
 def test_newer_build_of_an_imported_appimage_can_be_added(appimage, tmp_path, monkeypatch):
     monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
-    monkeypatch.setenv("XDG_DATA_DIRS", str(tmp_path / "system"))
     Installer().install(InstallRequest("appimage", str(appimage())), lambda *_: None)
     newer = appimage({"version": "1.1"})  # Different contents, same embedded launcher.
     result = Installer().install(InstallRequest("appimage", str(newer)), lambda *_: None)
@@ -124,6 +129,35 @@ def test_metadata_reader_bounds_output_and_time(monkeypatch):
     monkeypatch.setattr("housekeeper.appimage_identity.TIMEOUT", 0.05)
     with pytest.raises(ValueError, match="timed out"):
         _read_command([sys.executable, "-c", "import time; time.sleep(5)"])
+
+
+def test_cancel_interrupts_appimage_reader_and_rolls_back_import(appimage, tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    image = appimage()
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    started = threading.Event()
+    original = subprocess.Popen
+
+    def slow_reader(_argv, **kwargs):
+        child = original([sys.executable, "-c", "import time; time.sleep(10)"], **kwargs)
+        started.set()
+        return child
+
+    monkeypatch.setattr(subprocess, "Popen", slow_reader)
+    installer = Installer()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        task = pool.submit(
+            installer.install, InstallRequest("appimage", str(image)), lambda *_: None
+        )
+        assert started.wait(3)
+        installer.request_cancel()
+        with pytest.raises(OperationCancelled):
+            task.result(timeout=1)
+    assert image.is_file()
+    assert not list((tmp_path / "AppImages").iterdir())
+    assert not (tmp_path / "data/applications").exists()
 
 
 @pytest.mark.parametrize("existing_class", ["", "UserChosen"])

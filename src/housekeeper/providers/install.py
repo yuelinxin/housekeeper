@@ -19,12 +19,14 @@ from housekeeper.installations import (
 from housekeeper.models import ManagementError, OperationCancelled, OperationResult, Outcome
 from housekeeper.platforms import native_package_source
 from housekeeper.providers.flatpak import configured_installations, load_flatpak
+from housekeeper.providers.packages import byte_size
+from housekeeper.screenshots import MAX_SCREENSHOTS, Screenshot, screenshot_url
 
 # Remote catalogues are large and change rarely; a debounced keystroke must not
 # re-download every summary. Only the ranking is redone for each query.
 REMOTE_REF_TTL = 120.0
 _remote_refs: dict[tuple[str, str], tuple[float, tuple[InstallCandidate, ...]]] = {}
-# The loaded AppStream pool; like the refs, it is used only on the search thread.
+# Only the native search worker uses the distribution's AppStream pool.
 _appstream: list = []
 # Each Flatpak remote's parsed AppStream catalogue, reused until Flatpak replaces it.
 _flatpak_catalogues: dict[tuple[str, str], tuple] = {}
@@ -32,8 +34,17 @@ _flatpak_catalogues: dict[tuple[str, str], tuple] = {}
 
 def forget_remote_refs():
     _remote_refs.clear()
-    _appstream.clear()
     _flatpak_catalogues.clear()
+
+
+def forget_native_apps():
+    _appstream.clear()
+
+
+def installed_bytes(value):
+    """Treat missing package sizes and unsigned 'unknown' values as unavailable."""
+    size = byte_size(value)
+    return size if size and size < 2**64 - 1 else None
 
 
 def load_appstream():
@@ -45,6 +56,41 @@ def load_appstream():
     except (ImportError, ValueError):
         return None
     return As
+
+
+def snap_screenshots(item):
+    images = {}
+    for field in ("media", "screenshots"):
+        entries = item.get(field)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict) or (
+                field == "media" and entry.get("type") != "screenshot"
+            ):
+                continue
+            try:
+                url = screenshot_url(entry.get("url"))
+            except ValueError:
+                continue
+            images[url] = Screenshot(url)
+            if len(images) == MAX_SCREENSHOTS:
+                break
+        if images:
+            break
+    return tuple(images.values())
+
+
+def snap_text(item, key):
+    value = item.get(key)
+    return value.strip() if isinstance(value, str) else ""
+
+
+def snap_publisher(item):
+    publisher = item.get("publisher")
+    if isinstance(publisher, dict):
+        return snap_text(publisher, "display-name") or snap_text(publisher, "username")
+    return ""
 
 
 def search_snaps(worker, query):
@@ -82,13 +128,18 @@ def search_snaps(worker, query):
                     item["name"],
                     item["name"],
                     str(item.get("summary", "")),
-                    title=item["title"] if isinstance(item.get("title"), str) else "",
+                    title=snap_text(item, "title"),
                     # Snaps may declare the AppStream IDs that other sources use.
                     app_id=next(
                         (i for i in item.get("common-ids") or () if isinstance(i, str)), ""
                     ),
                     summary=str(item.get("summary", "")),
                     origin=_("Snap Store"),
+                    screenshots=snap_screenshots(item),
+                    developer=snap_text(item, "developer"),
+                    publisher=snap_publisher(item),
+                    version=snap_text(item, "version"),
+                    installed_size=installed_bytes(item.get("installed-size")),
                 )
                 for item in result["result"]
                 if isinstance(item, dict) and isinstance(item.get("name"), str)
@@ -187,7 +238,46 @@ def appstream_icon(component, directory=None):
     return max(files)[1] if files else ""
 
 
-def search_packages(worker, source, query):
+def appstream_developer(component):
+    developer = component.get_developer()
+    return (developer.get_name() or "").strip() if developer else ""
+
+
+def appstream_version(component):
+    """Read the newest release in this catalogue without fetching external release notes."""
+    releases = component.get_releases_plain()
+    if not releases:
+        return ""
+    releases.sort()
+    return next((r.get_version() for r in releases.get_entries() if r.get_version()), "")
+
+
+def appstream_screenshots(component):
+    """One localized image per screenshot, with the default first. Skip videos."""
+    shots = component.get_screenshots_all()
+    if not shots:
+        return ()
+    default = load_appstream().ScreenshotKind.DEFAULT
+    images = {}
+    for shot in sorted(shots, key=lambda s: s.get_kind() != default):
+        choices = []
+        for image in shot.get_images():
+            try:
+                url = screenshot_url(image.get_url())
+            except ValueError:
+                continue
+            # Prefer a HiDPI preview close to 1248px over a full desktop capture.
+            width = image.get_width() * image.get_scale()
+            choices.append((abs((width or 752) - 1248), url))
+        if choices:
+            _, url = min(choices)
+            images.setdefault(url, Screenshot(url, shot.get_caption() or ""))
+            if len(images) == MAX_SCREENSHOTS:
+                break
+    return tuple(images.values())
+
+
+def search_packages(worker, source, query, partial=None):
     client, pk = package_client(source)
     available = sum(
         1 << int(value)
@@ -220,7 +310,8 @@ def search_packages(worker, source, query):
         # An installed package names its repository as "installed:updates".
         repo = (p.get_data() or "").removeprefix("installed:")
         repo = "" if repo == "installed" else repo
-        details = (p.get_version(), p.get_arch(), repo)
+        version = p.get_version() or ""
+        details = (version, p.get_arch(), repo)
         if app is None:
             description = (*details, p.get_summary())
         else:
@@ -237,6 +328,9 @@ def search_packages(worker, source, query):
             summary=(app.get_summary() if app is not None else p.get_summary()) or "",
             origin=repo,
             installed=is_installed,
+            screenshots=appstream_screenshots(app) if app is not None else (),
+            developer=appstream_developer(app) if app is not None else "",
+            version=version,
         )
 
     # The catalogue lists real desktop apps, so plugins, libraries and -devel
@@ -253,6 +347,8 @@ def search_packages(worker, source, query):
         # Installed apps alone still look further, for what third-party repositories offer.
         if any(not c.installed for c in listed):
             return tuple(listed[:12])
+        if listed and partial:
+            partial(tuple(listed[:12]))
     # Packages without catalogue metadata, as in many third-party repositories: only
     # those providing a desktop application (application() RPM provides). Names hold
     # no phrases, so only the longest word is searched.
@@ -270,6 +366,23 @@ def search_packages(worker, source, query):
     names = {c.name for c in listed}
     more = ranked_matches(term, (candidate(*found[n]) for n in found if n not in names))
     return (*listed, *more)[:12]
+
+
+def package_installed_size(candidate, cancel):
+    """Query only the exact native package being reviewed, outside the search path."""
+    client, pk = package_client(candidate.source)
+    client.set_interactive(False)
+    result = client.get_details([candidate.target], cancel, lambda *_args: None, None)
+    checked_packages(result, pk)
+    ids = {candidate.target}
+    # DNF5 resolves "installed:updates" but returns just "installed" in GetDetails.
+    package, _, repo = candidate.target.rpartition(";")
+    if candidate.installed and repo.startswith("installed:"):
+        ids.add(f"{package};installed")
+    for details in result.get_details_array():
+        if details.get_package_id() in ids:
+            return installed_bytes(details.get_size())
+    return None
 
 
 def install_package(worker, candidate, progress):
@@ -336,6 +449,7 @@ def remote_candidates(fp, worker, installation, remote, scope):
             key[1],
             app_id=ref.get_name(),
             origin=f"{remote.get_title() or remote.get_name()} · {scope}",
+            installed_size=installed_bytes(ref.get_installed_size()),
         )
         for ref in installation.list_remote_refs_sync(remote.get_name(), worker.cancel)
         if ref.get_kind() == fp.RefKind.APP and ref.get_arch() == fp.get_default_arch()
@@ -391,18 +505,39 @@ def catalogue_candidate(candidate, component, directory):
         icon=appstream_icon(component, directory),
         app_id=component.get_id() or candidate.app_id,
         summary=component.get_summary() or "",
+        screenshots=appstream_screenshots(component),
+        developer=appstream_developer(component),
+        version=appstream_version(component),
         description=" · ".join(
             v for v in (component.get_summary(), candidate.name, candidate.description) if v
         ),
     )
 
 
-def search_flatpak(worker, query):
+def search_flatpak(worker, query, partial=None):
     fp = load_flatpak()
     installations, warnings = configured_installations(fp)
     candidates, matches, catalogued = [], [], {}
     As = load_appstream()
     enumerated = 0
+    previews = {}
+    term = search_term(query)
+    folded = term.casefold()
+
+    def results(final):
+        if matches:
+            found = dict.fromkeys(row[-1] for row in sorted(matches, key=lambda row: row[:2]))
+            found = tuple(found)[:12]
+        else:
+            # Save fuzzy matching across thousands of IDs for the final fallback.
+            pool = candidates if final else (c for c in candidates if folded in c.name.casefold())
+            found = ranked_matches(term, pool)
+        for candidate in found:
+            if candidate in catalogued and candidate not in previews:
+                previews[candidate] = catalogue_candidate(candidate, *catalogued[candidate])
+        return tuple(previews.get(c, c) for c in found)
+
+    previous = ()
     for installation in installations:
         worker.check_cancelled()
         try:
@@ -439,20 +574,27 @@ def search_flatpak(worker, query):
                 if installed.get(c.target, remote.get_name()) == remote.get_name()
             }
             candidates.extend(refs.values())
+            worker.check_cancelled()
             catalogue = remote_catalogue(installation, remote)
-            if catalogue is None:
-                continue
-            pool, apps, directory = catalogue
-            for ref in refs.keys() & apps.keys():
-                catalogued[refs[ref]] = (apps[ref], directory)
-            # Search names, summaries and keywords like native search, in relevance order.
-            for rank, component in enumerate(pool.search(query).as_array()):
-                bundle = component.get_bundle(As.BundleKind.FLATPAK)
-                ref = bundle.get_id() if bundle else ""
-                if ref in refs and ref in apps:
-                    # Reverse-DNS IDs end in words like "Application"; only the name counts.
-                    named = named_first(query, apps[ref].get_name() or "", "")
-                    matches.append((named, rank, refs[ref]))
+            if catalogue is not None:
+                pool, apps, directory = catalogue
+                for ref in refs.keys() & apps.keys():
+                    catalogued[refs[ref]] = (apps[ref], directory)
+                # Search names, summaries and keywords like native search, in relevance order.
+                for rank, component in enumerate(pool.search(query).as_array()):
+                    bundle = component.get_bundle(As.BundleKind.FLATPAK)
+                    ref = bundle.get_id() if bundle else ""
+                    if ref in refs and ref in apps:
+                        # Reverse-DNS IDs can end in "Application". Only the name counts.
+                        named = named_first(query, apps[ref].get_name() or "", "")
+                        matches.append((named, rank, refs[ref]))
+            # Publish before reading the next installation or doing a fuzzy ID search.
+            if partial:
+                worker.check_cancelled()
+                batch = results(final=False)
+                if batch and batch != previous:
+                    partial(batch)
+                    previous = batch
     # A source that could not be read is only an error when nothing could be searched;
     # otherwise a query with no match is reported as a plain absence of results.
     if not enumerated:
@@ -463,16 +605,9 @@ def search_flatpak(worker, query):
                 "No Flatpak sources are configured. Add or enable a source in Preferences → Software Sources, then try again."
             )
         )
-    if matches:
-        found = tuple(dict.fromkeys(row[-1] for row in sorted(matches, key=lambda row: row[:2])))
-    else:
-        # No catalogue match, e.g. a typo or an app without AppStream data: rank app IDs
-        # by the longest word, since IDs hold no phrases.
-        found = ranked_matches(search_term(query), candidates)
-    # Only the shown results read icon files; the catalogue names every listed app.
-    return tuple(
-        catalogue_candidate(c, *catalogued[c]) if c in catalogued else c for c in found[:12]
-    )
+    worker.check_cancelled()
+    # Catalogue matches are already fully ranked in the last batch.
+    return previous if partial and matches else results(final=True)
 
 
 def flatpak_installation(fp, worker, context):
@@ -612,7 +747,7 @@ def inspect_flatpakref(worker, path, fingerprint):
         values.get("Title") or name,
         name,
         summary=values.get("Comment", ""),
-        version=values.get("Branch", ""),
+        branch=values.get("Branch", ""),
         origin=urlsplit(url).hostname or url,
         # Without a key in the file, Flatpak cannot verify what the source serves.
         verified=bool(values.get("GPGKey")),
@@ -624,24 +759,21 @@ def inspect_flatpakref(worker, path, fingerprint):
     )
 
 
-def bundle_listing(bundle):
-    """The bundle's own AppStream name and summary, when it carries readable metadata."""
+def bundle_component(bundle):
+    """Read the bundle's own AppStream metadata, if available."""
     import gzip
 
     As = load_appstream()
     appstream = bundle.get_appstream()
     if As is None or appstream is None:
-        return "", ""
+        return None
     try:
         metadata = As.Metadata()
         metadata.set_format_style(As.FormatStyle.CATALOG)
         metadata.parse_data(gzip.decompress(appstream.get_data()).decode(), -1, As.FormatKind.XML)
-        component = metadata.get_component()
+        return metadata.get_component()
     except (GLib.Error, OSError, UnicodeDecodeError, EOFError):
-        return "", ""
-    if component is None:
-        return "", ""
-    return component.get_name() or "", component.get_summary() or ""
+        return None
 
 
 def inspect_flatpak_bundle(worker, path, fingerprint):
@@ -653,7 +785,8 @@ def inspect_flatpak_bundle(worker, path, fingerprint):
     if bundle.get_kind() != fp.RefKind.APP:
         raise ManagementError(_("This file installs a runtime, not an app."))
     worker.check_cancelled()
-    title, summary = bundle_listing(bundle)
+    component = bundle_component(bundle)
+    title = component.get_name() if component else ""
     # Bundles may carry 64px and 128px icons; the larger one stays sharp on the install page.
     icon = bundle.get_icon(128) or bundle.get_icon(64)
     origin = bundle.get_origin() or ""
@@ -662,8 +795,11 @@ def inspect_flatpak_bundle(worker, path, fingerprint):
         path,
         title or bundle.get_name(),
         bundle.get_name(),
-        summary=summary,
-        version=bundle.get_branch() or "",
+        summary=(component.get_summary() or "") if component else "",
+        developer=appstream_developer(component) if component else "",
+        version=appstream_version(component) if component else "",
+        branch=bundle.get_branch() or "",
+        installed_size=installed_bytes(bundle.get_installed_size()),
         origin=urlsplit(origin).hostname or origin,
         # A bundle can only carry its own key, which proves nothing about its publisher.
         verified=False,
@@ -729,7 +865,9 @@ def inspect_package_file(worker, kind, path, fingerprint):
         name,
         name,
         summary=details[0].get_summary() or "",
-        version=" · ".join(v for v in (version, arch) if v),
+        version=version,
+        arch=arch,
+        installed_size=installed_bytes(details[0].get_size()),
         fingerprint=fingerprint,
     )
 

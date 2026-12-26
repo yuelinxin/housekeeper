@@ -203,6 +203,22 @@ def test_rpm_cancelled_discovery_does_not_refresh_sources(rpm_update):
     assert backend.refreshed == backend.queried == 0
 
 
+def test_cancel_during_packagekit_connection_prevents_download(rpm_update, monkeypatch):
+    provider, app, backend = rpm_update
+    plan = provider.prepare_update(app, [app], lambda *_: None).plan
+    calls = list(backend.calls)
+
+    def connect(_operation):
+        provider.request_cancel()
+        assert provider.cancel.is_cancelled()
+        raise GLib.Error.new_literal(Gio.io_error_quark(), "Cancelled", Gio.IOErrorEnum.CANCELLED)
+
+    monkeypatch.setattr(provider, "_client", connect)
+    with pytest.raises(OperationCancelled):
+        provider.download_updates([plan], lambda *_: None)
+    assert backend.calls == calls and not backend.deployed
+
+
 def test_rpm_current_requires_successful_query(rpm_update):
     provider, app, backend = rpm_update
     backend.candidates = []

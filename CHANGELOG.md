@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.5.0 — 2026-12-26
+
+- Open results in Install Apps as soon as a source responds. Other sources can
+  finish searching without changing your selected package.
+- Use the arrow on the Install button to see or change the source, even when
+  only one is available. Review the developer, version and estimated installed
+  size, and browse or enlarge screenshots supplied by the source.
+- Keep the app icon, name and actions on one row. During installation, progress
+  and Cancel stay beside the app name, including in narrow windows.
+- Check for updates when Housekeeper opens by default. Automatic checks respect
+  the daily or weekly interval. You can still check manually or when opening Updates.
+- Cancel downloads more quickly. After 30 seconds without new results or progress,
+  Install Apps and Updates show a timeout and request cancellation. Partial search
+  results stay available. Package managers can finish a write that cannot be
+  interrupted safely. Adjust the timeout in Preferences → General → Network.
+
 ## 0.4.0 — 2026-11-24
 
 - Add native packages for Ubuntu 24.04, Debian 13 and current Arch Linux, attached
