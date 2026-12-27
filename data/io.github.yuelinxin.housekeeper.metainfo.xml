@@ -34,6 +34,11 @@
   <provides><binary>housekeeper</binary></provides>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.5.2" date="2026-12-26" type="stable">
+      <description>
+        <p>Housekeeper’s tuxedo now appears larger in your launcher and dock. Both the color and monochrome icons keep their rounded corners without the extra transparent margins.</p>
+      </description>
+    </release>
     <release version="0.5.1" date="2026-12-26" type="stable">
       <description>
         <p>Look for Housekeeper’s new black tuxedo and red bow tie in your app launcher. The monochrome icon now matches it.</p>

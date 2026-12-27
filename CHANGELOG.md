@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.2 — 2026-12-26
+
+- Housekeeper’s tuxedo now fills more of the icon in your launcher and dock.
+  Both the color and monochrome icons keep their rounded corners without
+  the extra transparent margins.
+
 ## 0.5.1 — 2026-12-26
 
 - Housekeeper has a new app icon. Look for a black tuxedo, white shirt and

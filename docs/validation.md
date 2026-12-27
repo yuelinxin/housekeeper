@@ -1,5 +1,14 @@
 # Validation record
 
+## v0.5.2 release checks — December 26, 2026
+
+- Meson built and staged Housekeeper 0.5.2. Both SVGs match the source files.
+  The color and symbolic icons reach all four edges of the canvas at 16, 24,
+  32, 48, 64, 128 and 256 pixels. Only the SVG view boxes changed.
+- The local suite passed 838 tests, including release metadata and archive
+  reproducibility. One test skipped because the host lacks `dpkg-query`.
+  AppStream, desktop entry, GSettings, Ruff and mypy checks passed.
+
 ## v0.5.1 release checks — December 26, 2026
 
 - Meson built and staged Housekeeper 0.5.1. Both installed SVGs match the
