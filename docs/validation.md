@@ -1,5 +1,15 @@
 # Validation record
 
+## v0.5.1 release checks — December 26, 2026
+
+- Meson built and staged Housekeeper 0.5.1. Both installed SVGs match the
+  source files. GTK resolved the color and symbolic icons from the staged
+  installation at 16, 24, 32, 48, 64 and 128 pixels. Visual checks covered
+  both variants at small sizes and the color icon in the About window.
+- The local suite passed 838 tests, including release metadata and source
+  archive reproducibility. One test skipped because the host lacks `dpkg-query`.
+  AppStream, desktop entry, GSettings, Ruff and mypy checks passed.
+
 ## v0.5.0 release checks — December 26, 2026
 
 - The version checks cover Python, Meson, both RPM version entries, Debian,

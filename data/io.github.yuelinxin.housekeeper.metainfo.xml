@@ -34,6 +34,11 @@
   <provides><binary>housekeeper</binary></provides>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.5.1" date="2026-12-26" type="stable">
+      <description>
+        <p>Look for Housekeeper’s new black tuxedo and red bow tie in your app launcher. The monochrome icon now matches it.</p>
+      </description>
+    </release>
     <release version="0.5.0" date="2026-12-26" type="stable">
       <description>
         <p>Find apps sooner and compare installation sources before installing.</p>

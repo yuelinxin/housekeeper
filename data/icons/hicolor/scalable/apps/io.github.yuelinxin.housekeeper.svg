@@ -1,13 +1,84 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="12 10 104 104">
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="128" height="128" viewBox="0 0 128 128">
+  <title>Housekeeper</title>
+  <desc>Black dinner jacket with a white dress shirt and a red bow tie.</desc>
   <defs>
-    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#62a0ea"/><stop offset="1" stop-color="#1c71d8"/></linearGradient>
-    <linearGradient id="roof" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#99c1f1"/><stop offset="1" stop-color="#3584e4"/></linearGradient>
+    <linearGradient id="hem">
+      <stop stop-color="#2b2d36"/>
+      <stop offset=".08" stop-color="#50525d"/>
+      <stop offset=".18" stop-color="#343641"/>
+      <stop offset=".82" stop-color="#343641"/>
+      <stop offset=".92" stop-color="#50525d"/>
+      <stop offset="1" stop-color="#2b2d36"/>
+    </linearGradient>
+    <linearGradient id="jacket" x2="0" y2="1">
+      <stop stop-color="#373a46"/>
+      <stop offset="1" stop-color="#22232d"/>
+    </linearGradient>
+    <linearGradient id="satin" x2="0" y2="1">
+      <stop stop-color="#636773"/>
+      <stop offset=".5" stop-color="#474b57"/>
+      <stop offset="1" stop-color="#30333e"/>
+    </linearGradient>
+    <linearGradient id="neck" x2="0" y2="1">
+      <stop stop-color="#aaaab5"/>
+      <stop offset=".8" stop-color="#e0e1e8"/>
+    </linearGradient>
+    <linearGradient id="cotton" x2="0" y2="1">
+      <stop stop-color="#c9cbd4"/>
+      <stop offset=".62" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#f0eff3"/>
+    </linearGradient>
+    <linearGradient id="ribbon" x2="0" y2="1">
+      <stop stop-color="#ff6059"/>
+      <stop offset=".45" stop-color="#f62c3d"/>
+      <stop offset="1" stop-color="#d60926"/>
+    </linearGradient>
+    <linearGradient id="knot" x2="0" y2="1">
+      <stop stop-color="#ff7066"/>
+      <stop offset="1" stop-color="#e5192b"/>
+    </linearGradient>
+    <path id="lapels" d="M32 12 20 31Q18 34 21 35L31 39 20 44Q18 45 20 48L64 104
+                         108 48Q110 45 108 44L97 39 107 35Q110 34 108 31L96 12 64 94Z"/>
+    <path id="loop" d="M64 43 44 34C39 32 35 33 34 39Q33 47 34 55C35 61 39 62 44 60L64 51Z"/>
+    <rect id="center" x="56" y="38" width="16" height="18" rx="5"/>
+    <g id="bow">
+      <use xlink:href="#loop"/>
+      <use xlink:href="#loop" transform="translate(128 0) scale(-1 1)"/>
+      <use xlink:href="#center"/>
+    </g>
   </defs>
-  <rect x="20" y="48" width="88" height="66" rx="14" fill="#1a5fb4"/>
-  <rect x="20" y="42" width="88" height="66" rx="14" fill="url(#body)"/>
-  <path d="M56 13q8-6 16 0l40.8 30.6A8 8 0 0 1 116 50a8 8 0 0 1-8 8H20a8 8 0 0 1-8-8 8 8 0 0 1 3.2-6.4Z" fill="url(#roof)"/>
-  <rect x="36" y="62" width="22" height="22" rx="5" fill="#fff"/>
-  <rect x="70" y="62" width="22" height="22" rx="5" fill="#fff"/>
-  <path d="M39 93q25 10 50 0" fill="none" stroke="#c0dbf6" stroke-width="6" stroke-linecap="round"/>
-  <path d="m75 72 4 4 8-9" fill="none" stroke="#26a269" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <rect x="12" y="16" width="104" height="100" rx="20" fill="url(#hem)"/>
+  <rect x="12" y="12" width="104" height="100" rx="20" fill="url(#jacket)"/>
+  <rect x="12.5" y="12.5" width="103" height="99" rx="19.5" stroke="#fff" stroke-opacity=".09" fill="none"/>
+
+  <g id="shirt">
+    <path d="M32 12H96L64 96Z" fill="url(#cotton)"/>
+    <path d="M32 12H96L84 47 64 32 44 47Z" fill="#fff"/>
+    <path d="M49 12H79L64 32Z" fill="url(#neck)"/>
+    <g fill="#2d2f38">
+      <circle cx="64" cy="67" r="3"/>
+      <circle cx="64" cy="79" r="3"/>
+    </g>
+  </g>
+
+  <use xlink:href="#lapels" y="2" fill="#14121f" opacity=".5"/>
+  <use xlink:href="#lapels" fill="url(#satin)"/>
+
+  <g id="pocket">
+    <path d="M94 82 105 74V82Z" fill="#c7c7d0"/>
+    <path d="M88 82 98 73 103 82Z" fill="#fff"/>
+    <rect x="86" y="82" width="22" height="4" rx="1" fill="#494d59"/>
+  </g>
+
+  <g id="bow-tie">
+    <use xlink:href="#bow" fill="#1a1124" opacity=".16" y="4"/>
+    <use xlink:href="#bow" fill="#a50e29" y="2"/>
+    <use xlink:href="#bow" fill="url(#ribbon)"/>
+    <path d="M58 44 45 46Q43 47 45 48L58 50ZM70 44 83 46Q85 47 83 48L70 50Z" fill="#bc122b"/>
+    <rect x="54" y="40" width="20" height="16" rx="5" fill="#a50e29" opacity=".6"/>
+    <use xlink:href="#center" y="2" fill="#b4112c"/>
+    <use xlink:href="#center" fill="url(#knot)"/>
+  </g>
 </svg>

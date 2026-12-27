@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.1 — 2026-12-26
+
+- Housekeeper has a new app icon. Look for a black tuxedo, white shirt and
+  red bow tie in your app launcher. The monochrome icon now matches it.
+
 ## 0.5.0 — 2026-12-26
 
 - Open results in Install Apps as soon as a source responds. Other sources can
