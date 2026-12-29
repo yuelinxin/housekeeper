@@ -122,6 +122,9 @@ def merged_bins(installation, monkeypatch):
     (f.root / "usr/sbin").symlink_to("bin")
     (f.root / "bin").symlink_to("usr/bin")
     (f.root / "sbin").symlink_to("usr/sbin")
+    # These tests replace PATH, hiding host tools such as dpkg-query. Revalidate
+    # against a fresh copy of the same synthetic RPM index used by record().
+    monkeypatch.setattr("housekeeper.inventory.discovery_indexes", lambda: (f.index(),))
     monkeypatch.setattr(
         "housekeeper.providers.rpm.COMMAND_ALIASES",
         {
@@ -144,7 +147,6 @@ def test_merged_bin_search_order_keeps_rpm_actions(merged_bins, monkeypatch, dir
     app = f.record(desktop)
     assert app.entries[0].executable == str(f.root / directory / "example")
     assert app.action == Action.UNINSTALL and app.update_action == UpdateAction.CHECK
-    monkeypatch.setattr("housekeeper.providers.rpm.RpmIndex", f.index)
     RpmProvider._validate_app(app)
 
 
@@ -191,7 +193,6 @@ def test_merged_bin_verification_rejects_changes(merged_bins, monkeypatch, chang
         shadow.symlink_to(executable.parent)
         monkeypatch.setenv("PATH", str(shadow))
     assert_blocked(f.record(desktop))
-    monkeypatch.setattr("housekeeper.providers.rpm.RpmIndex", f.index)
     with pytest.raises(ManagementError, match="changed"):
         RpmProvider._validate_app(app)
 
