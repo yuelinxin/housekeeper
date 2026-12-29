@@ -1,5 +1,5 @@
 Name:           housekeeper
-Version:        0.5.2
+Version:        0.5.3
 Release:        1%{?dist}
 Summary:        Understand and manage installed desktop applications
 License:        MIT AND CC0-1.0 AND LGPL-3.0-only
@@ -77,6 +77,10 @@ appstreamcli validate --no-net %{buildroot}%{_datadir}/metainfo/io.github.yuelin
 %{_datadir}/icons/hicolor/symbolic/apps/io.github.yuelinxin.housekeeper-symbolic.svg
 
 %changelog
+* Tue Dec 29 2026 Yuelin Xin <yuelinxin@users.noreply.github.com> - 0.5.3-1
+- Restore RPM management through merged system paths and fix custom icons in Flatseal.
+- Simplify app details, show source versions and hide retired Flatpaks with replacements.
+
 * Sat Dec 26 2026 Yuelin Xin <yuelinxin@users.noreply.github.com> - 0.5.2-1
 - Remove the transparent margins around the color and symbolic app icons.
 

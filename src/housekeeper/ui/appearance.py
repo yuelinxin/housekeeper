@@ -20,12 +20,7 @@ ICON_REFRESH_NOTICE = _(
 
 class AppearanceGroup(Adw.PreferencesGroup):
     def __init__(self, window, app):
-        super().__init__(
-            title=_("Appearance"),
-            description=_(
-                "Customize this app's launcher icons. Other apps keep their current icons."
-            ),
-        )
+        super().__init__(title=_("Appearance"))
         self.window = window
         self.app = app
         self.connections = []

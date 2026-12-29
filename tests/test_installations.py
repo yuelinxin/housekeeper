@@ -535,6 +535,8 @@ def test_flatpak_search_keeps_scope_branch_and_remote(monkeypatch):
             get_kind=lambda: kind,
             get_arch=lambda: arch,
             get_branch=lambda: branch,
+            get_eol=lambda: None,
+            get_eol_rebase=lambda: None,
             get_installed_size=lambda: 0,
             format_ref=lambda: f"app/{name}/{arch}/{branch}",
         )
@@ -600,17 +602,46 @@ def flatpak_installation(refs, monkeypatch, warnings=(), path="/user/flatpak"):
     return installation
 
 
-def flatpak_ref(name, kind=1, arch="x86_64", branch="stable", origin="flathub"):
+def flatpak_ref(
+    name, kind=1, arch="x86_64", branch="stable", origin="flathub", *, eol=None, rebase=None
+):
     return NS(
         get_name=lambda: name,
         get_origin=lambda: origin,
         get_kind=lambda: kind,
         get_arch=lambda: arch,
         get_branch=lambda: branch,
+        get_eol=lambda: eol,
+        get_eol_rebase=lambda: rebase,
         get_installed_size=lambda: 353000000,
         get_download_size=lambda: 134000000,
         format_ref=lambda: f"app/{name}/{arch}/{branch}",
     )
+
+
+def test_flatpak_search_excludes_only_retired_refs_with_replacements(monkeypatch):
+    current = flatpak_ref("org.mozilla.firefox")
+    old = flatpak_ref("org.mozilla.Firefox", eol="Renamed", rebase=current.format_ref())
+    retired = flatpak_ref("org.mozilla.firefox", branch="legacy", eol="Unsupported")
+    beta = flatpak_ref("org.mozilla.firefox", branch="beta", rebase=current.format_ref())
+    flatpak_installation([old, current, retired, beta], monkeypatch)
+    expected = {ref.format_ref() for ref in (current, retired, beta)}
+    for query in ("firefox", "firefx"):
+        batches = []
+        results = Installer().search("flatpak", query, batches.append)
+        assert {item.target for item in results} == expected
+        assert all(item.target != old.format_ref() for batch in batches for item in batch)
+
+
+@pytest.mark.parametrize("identifier, scope", [("default", "System"), ("work", "System · work")])
+def test_install_menu_keeps_named_flatpak_installations(monkeypatch, identifier, scope):
+    installation = flatpak_installation(
+        [flatpak_ref("org.gnome.Maps")], monkeypatch, path="/system"
+    )
+    installation.get_is_user = lambda: False
+    installation.get_id = lambda: identifier
+    (candidate,) = Installer().search("flatpak", "maps")
+    assert (candidate.origin, candidate.scope, candidate.context) == ("Flathub", scope, "/system")
 
 
 def test_an_unrelated_source_warning_does_not_mask_an_empty_result(monkeypatch):
@@ -992,7 +1023,8 @@ def test_flatpak_search_uses_each_remotes_appstream_catalogue(tmp_path, monkeypa
     assert [c.installed for c in found] == [False, True, False]
     studio = found[0]
     assert studio.title == "OBS Studio" and studio.remote == "flathub"
-    assert studio.app_id == "com.obsproject.Studio" and studio.origin == "Flathub · User"
+    assert studio.app_id == "com.obsproject.Studio" and studio.origin == "Flathub"
+    assert studio.scope == "User"
     assert studio.summary == "Live stream and record videos"
     assert studio.developer == "Video & Audio" and studio.version == "1.10"
     assert studio.installed_size == 353000000
@@ -1063,7 +1095,9 @@ def test_combined_results_merge_one_app_across_sources():
     tool = InstallCandidate("snap", "firefox-tool", "firefox-tool", title="Fox Tool")
     order = ["flatpak", "rpm", "snap"]
     choices = group_candidates(
-        "firefox", {"rpm": (native, plain), "flatpak": (system, user), "snap": (tool, snap)}, order
+        "firefox",
+        {"rpm": (native, plain), "flatpak": (system, system, user), "snap": (tool, snap)},
+        order,
     )
     firefox = choices[0]
     assert firefox.options == (system, user, native, snap)

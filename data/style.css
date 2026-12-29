@@ -64,6 +64,8 @@ splitbutton.pill > button:dir(rtl),
 splitbutton.pill > menubutton > button:dir(ltr) { border-radius: 0 999px 999px 0; }
 .compact-app-header splitbutton.pill > button { padding: 10px 14px; }
 .compact-app-header splitbutton.pill > menubutton > button { padding: 10px 8px; }
+list.install-sources { background: transparent; }
+list.install-sources > row { padding: 0; border-radius: 8px; }
 /* Give every screenshot the same space, including portrait and loading states. */
 .screenshot-frame {
   min-height: 300px;

@@ -153,6 +153,9 @@ fallback. Changes and resets made there are still recorded, and the next Houseke
 launch in a GNOME session applies them, so a reset elsewhere does not leave a custom
 named icon behind in GNOME.
 The generated theme inherits the current theme and never changes installed icons.
+It contains the custom PNGs so Flatpak apps such as Flatseal can load them by
+name without access to Housekeeper's data directory. The next Housekeeper launch
+in GNOME rebuilds older themes that used absolute symbolic links.
 Shared and generic names are deliberately excluded. Changing themes while Housekeeper
 is closed suspends named overrides until its next launch; desktop-file overrides
 remain in place. Running windows still need the correct desktop association, and

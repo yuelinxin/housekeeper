@@ -1,8 +1,11 @@
 """Desktop/theme integration is source-independent and never changes host settings."""
 
+import errno
+import hashlib
 import json
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -14,7 +17,7 @@ from housekeeper.app_icons import (
     refresh_icon_theme,
     save_app_icon,
 )
-from housekeeper.appearance import can_reset_icon
+from housekeeper.appearance import can_reset_icon, store_icon_image
 from housekeeper.discovery import read_entry
 from housekeeper.models import AppRecord, ManagementError, Source
 
@@ -115,12 +118,13 @@ def test_chrome_panel_alias_and_inherited_icons_resolve_in_real_gtk(desktop, set
     theme = Gtk.IconTheme.new()
     theme.set_search_path([str(root / "icons"), "/usr/share/icons", "/usr/share/pixmaps"])
     theme.set_theme_name(settings.theme)
+    expected = Path(reread(app, root).entries[0].icon).read_bytes()
     # The extension requests this name directly, ignoring the desktop Icon field.
     for size in (16, 32, 64, 128):
         icon = theme.lookup_icon(
             "chrome-app-Default", None, size, 1, Gtk.TextDirection.NONE, Gtk.IconLookupFlags(0)
         )
-        assert Path(icon.get_file().get_path()).resolve() == Path(reread(app, root).entries[0].icon)
+        assert Path(icon.get_file().get_path()).read_bytes() == expected
     symbolic = theme.lookup_icon(
         "chrome-app-Default",
         None,
@@ -129,8 +133,64 @@ def test_chrome_panel_alias_and_inherited_icons_resolve_in_real_gtk(desktop, set
         Gtk.TextDirection.NONE,
         Gtk.IconLookupFlags.FORCE_SYMBOLIC,
     )
-    assert Path(symbolic.get_file().get_path()).resolve() == Path(reread(app, root).entries[0].icon)
+    assert Path(symbolic.get_file().get_path()).read_bytes() == expected
     assert theme.has_icon("folder")  # Unrelated icons still come from the user's theme.
+
+
+def test_refresh_migrates_absolute_links_for_flatpak_icon_lookup(desktop, setup_icons):
+    import gi
+
+    gi.require_version("Gdk", "4.0")
+    gi.require_version("Gtk", "4.0")
+    from gi.repository import Gdk, Gtk
+
+    root, image, settings = setup_icons
+    name = "org.example.App"
+    launcher = desktop(root=root / "applications", filename=name + ".desktop", Icon=name)
+    png = store_icon_image(image)
+    aliases = [name, name + "-symbolic"]
+    apps = {"owner": {"ids": [launcher.name], "aliases": aliases, "icon": str(png)}}
+    # Reproduce the previous release's manifest and its matching theme name.
+    manifest = json.dumps({"apps": apps, "base": "Adwaita"}, sort_keys=True).encode()
+    settings.theme = "housekeeper-icons-" + hashlib.sha256(manifest).hexdigest()[:24]
+    old = root / "icons" / settings.theme
+    icons = theme_icons(root, settings)
+    icons.mkdir(parents=True)
+    for alias in aliases:
+        (icons / (alias + ".png")).symlink_to(png)
+    (old / "housekeeper.json").write_bytes(manifest)
+    state = {"version": 1, "apps": apps, "base": "Adwaita", "theme": settings.theme}
+    (root / "housekeeper/app-icons.json").write_text(json.dumps(state))
+
+    refresh_icon_theme(settings)
+    assert not old.exists()
+    assert "Inherits=Adwaita" in (root / "icons" / settings.theme / "index.theme").read_text()
+    # Flatpak exposes the host's icons directory at a different path, without
+    # the adjacent Housekeeper data. GTK lookup alone can return a broken link.
+    mounted = root / "user-share/icons"
+    mounted.parent.mkdir()
+    (root / "icons").rename(mounted)
+    expected = png.read_bytes()
+    png.unlink()
+    theme = Gtk.IconTheme.new()
+    theme.set_search_path([str(mounted)])
+    theme.set_theme_name(settings.theme)
+    for alias in aliases:
+        icon = theme.lookup_icon(alias, None, 48, 1, Gtk.TextDirection.NONE, Gtk.IconLookupFlags(0))
+        assert Path(icon.get_file().get_path()).read_bytes() == expected
+        assert Gdk.Texture.new_from_file(icon.get_file()).get_width() > 0
+
+
+def test_theme_copies_icons_across_filesystems(desktop, setup_icons):
+    root, image, settings = setup_icons
+    app = app_for([desktop(Icon="original")])
+    # Simulate a separate mount for XDG_DATA_HOME/icons.
+    with patch("housekeeper.app_icons.os.link", side_effect=OSError(errno.EXDEV, "cross-device")):
+        save_app_icon(app, image, [app], settings=settings)
+    original = Path(reread(app, root).entries[0].icon)
+    alias = theme_icons(root, settings) / "original.png"
+    assert not alias.samefile(original)
+    assert alias.read_bytes() == original.read_bytes()
 
 
 def test_shared_and_generic_names_do_not_replace_other_apps(desktop, setup_icons):
@@ -322,7 +382,7 @@ def test_change_in_another_desktop_updates_the_gnome_override(
     session("GNOME")
     save_app_icon(app, image, [app])
     stale = settings.theme
-    first = (theme_icons(root, settings) / "original.png").resolve()
+    first = (theme_icons(root, settings) / "original.png").read_bytes()
 
     second_image = tmp_path / "second.svg"
     second_image.write_text(
@@ -336,8 +396,8 @@ def test_change_in_another_desktop_updates_the_gnome_override(
     refresh_icon_theme()
     assert settings.theme not in {stale, "Adwaita"}
     assert not (root / "icons" / stale).exists()
-    second = (theme_icons(root, settings) / "original.png").resolve()
-    assert second != first and second == Path(reread(app, root).entries[0].icon)
+    second = (theme_icons(root, settings) / "original.png").read_bytes()
+    assert second != first and second == Path(reread(app, root).entries[0].icon).read_bytes()
 
 
 def test_corrupt_state_leaves_launchers_unchanged(desktop, setup_icons):

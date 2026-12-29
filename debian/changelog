@@ -1,3 +1,12 @@
+housekeeper (0.5.3-1) unstable; urgency=medium
+
+  * Fix custom icons in Flatseal and simplify application details.
+  * Show versions alongside installation sources and hide retired Flatpaks
+    that declare a replacement.
+  * Restore RPM management through merged system paths.
+
+ -- Yuelin Xin <yuelinxin@users.noreply.github.com>  Tue, 29 Dec 2026 15:00:00 -0800
+
 housekeeper (0.5.2-1) unstable; urgency=medium
 
   * Remove the transparent margins around the color and symbolic app icons.

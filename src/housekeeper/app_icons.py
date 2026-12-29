@@ -166,7 +166,9 @@ def _aliases(app, missing_ok=False):
 
 
 def _theme_payload(base, apps):
-    return json.dumps({"base": base, "apps": apps}, sort_keys=True).encode()
+    # Change the generation even for unchanged overrides so refresh_icon_theme
+    # replaces legacy themes whose absolute symlinks break inside Flatpak.
+    return json.dumps({"format": 2, "base": base, "apps": apps}, sort_keys=True).encode()
 
 
 def _theme_name(payload):
@@ -211,8 +213,19 @@ def _make_theme(state, current):
         icons = staging / "scalable/apps"
         icons.mkdir(parents=True)
         for app in state["apps"].values():
+            # Flatpak mounts the host's icons directory, but not housekeeper/icons.
+            # A hard link shares the immutable PNG without needing its original path.
+            source = Path(app["icon"])
+            if source.is_symlink() or not source.is_file():
+                continue
             for alias in app["aliases"]:
-                (icons / (alias + ".png")).symlink_to(app["icon"])
+                destination = icons / (alias + ".png")
+                try:
+                    os.link(source, destination, follow_symlinks=False)
+                except OSError:
+                    # The theme can be on another filesystem or lack hard links.
+                    with destination.open("xb") as stream:
+                        stream.write(source.read_bytes())
         (staging / "index.theme").write_text(
             "[Icon Theme]\nName=Housekeeper Custom Icons\n"
             f"Inherits={base}\nDirectories=scalable/apps\n\n"

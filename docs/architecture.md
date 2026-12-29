@@ -19,7 +19,12 @@ generic interpreters and launch helpers cannot identify their guest applications
 
 RPM source attribution is separate from permission to manage the application.
 `RpmAttribution` compares launcher and entry-point file digests and symlink targets
-with installed RPM headers. Shared commands require a matching installed RPM dependency;
+with installed RPM headers. An exact RPM path takes priority. On merged systems,
+lookup also recognizes `/bin`, `/sbin` and `/usr/sbin` when the directory resolves
+to its system counterpart under `/usr`. The executable itself still undergoes
+each symlink and digest check. The original launch path remains part of the
+evidence checked before management operations.
+Shared commands require a matching installed RPM dependency;
 an interpreter also requires an application-owned script argument. D-Bus activation
 requires a verified service with a matching name, owned by the app or a direct
 dependency, whose entry point belongs to the application itself. Higher-priority
@@ -164,6 +169,11 @@ The install page places the action beside the icon, name and summary. Search res
 use an `Adw.SplitButton`. Its arrow opens the Install From menu even for one source
 or when the main action is disabled. The menu lists each Flatpak installation and
 remote separately and follows the Preferred Source setting (Flatpak by default).
+The menu puts the remote name above the format and installation scope. Named
+system installations keep their names. Each row shows the version on the right
+or Unknown if unavailable. Installed copies keep their badge below the version.
+When both the label and version match, the menu shows the differing identifiers.
+The full target, remote and installation path are available on hover.
 Choosing a source updates the package details and screenshots. Only the main button
 starts installation. If more sources arrive, the menu keeps the selected package.
 Starting an installation stops the search and keeps the results already shown.
@@ -225,7 +235,9 @@ DNF5 backend's `NOT_INSTALLED` filter still returns an installed build that a
 repository also carries. An installed package's `installed:<repo>` data shows as its
 repository.
 
-Flatpak search reads each enabled remote's own AppStream catalogue, the
+Flatpak search excludes retired refs with a declared replacement before matching
+catalogue entries or app IDs. This leaves the installed app inventory unchanged.
+Search reads each enabled remote's own AppStream catalogue, the
 `appstream.xml.gz` Flatpak keeps in the remote's AppStream directory, and never
 downloads one; Flatpak refreshes it when the remote is updated. A parsed catalogue
 is reused until its resolved directory, size or modification time changes. Desktop

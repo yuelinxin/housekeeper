@@ -822,6 +822,9 @@ class HousekeeperWindow(Adw.ApplicationWindow):
         toolbar = Adw.ToolbarView()
         toolbar.add_top_bar(Adw.HeaderBar())
         header = AppHeader(app.icon, app.name, f"{BADGES[app.source.value]} · {app.scope}")
+        header.summary.set_selectable(True)
+        # Keep initial keyboard focus on the actions instead of selecting the summary.
+        header.summary.set_focusable(False)
         scroll, body = details_body(header)
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.detail_notice = Adw.Banner(title="")
@@ -873,7 +876,6 @@ class HousekeeperWindow(Adw.ApplicationWindow):
             status.add_css_class("dim-label")
             body.append(status)
         installation = Adw.PreferencesGroup(title=_("Installation"))
-        self._property(installation, _("Source"), BADGES[app.source.value])
         self._property(installation, _("Version"), app.version or _("Unknown"))
         installed = Adw.ActionRow(
             title=_("Last Updated"), subtitle=last_updated_date(app, detailed=True)
@@ -888,15 +890,17 @@ class HousekeeperWindow(Adw.ApplicationWindow):
             )
         )
         installation.add(installed)
-        self._property(installation, _("Scope"), app.scope)
         if app.scope == "Unknown":
             self._property(
                 installation,
                 _("Scope Details"),
                 _("The installation scope could not be verified from its desktop entry."),
             )
-        self._property(installation, _("Desktop Entry Scope"), app.metadata.get("entry_scope", ""))
-        self._property(installation, _("Application or Package ID"), app.identity)
+        entry_scope = app.metadata.get("entry_scope")
+        if entry_scope and entry_scope != app.scope:
+            self._property(installation, _("Desktop Entry Scope"), entry_scope)
+        if app.identity != app.location:
+            self._property(installation, _("Application or Package ID"), app.identity)
         self._property(installation, _("Origin"), app.origin)
         self._property(installation, _("Browser Profile"), app.metadata.get("profile", ""))
         body.append(installation)
@@ -921,26 +925,22 @@ class HousekeeperWindow(Adw.ApplicationWindow):
             )
 
         files = Adw.PreferencesGroup(title=_("File Locations"))
-        self._property(files, _("Installation Location"), app.location, True)
-        self._property(
-            files, _("Browser Data Directory"), app.metadata.get("user_data_dir", ""), True
-        )
         seen = set()
+
+        def add_path(title, path):
+            if path and path not in seen:
+                self._property(files, title, path, True)
+                seen.add(path)
+
+        add_path(_("Installation Location"), app.location)
+        add_path(_("Browser Data Directory"), app.metadata.get("user_data_dir", ""))
+        program = _("Host Program") if app.source in {Source.WEB, Source.STEAM} else _("Program")
         for entry in app.entries:
-            self._property(files, _("Desktop Entry"), str(entry.path), True)
-            if entry.executable and entry.executable not in seen:
-                self._property(
-                    files,
-                    _("Host Program") if app.source in {Source.WEB, Source.STEAM} else _("Program"),
-                    entry.executable,
-                    True,
-                )
-                seen.add(entry.executable)
-                if entry.resolved_executable != entry.executable:
-                    self._property(
-                        files, _("Resolved Program Path"), entry.resolved_executable, True
-                    )
-        body.append(files)
+            add_path(_("Desktop Entry"), str(entry.path))
+            add_path(program, entry.executable)
+            add_path(_("Resolved Program Path"), entry.resolved_executable)
+        if seen:
+            body.append(files)
         self.appearance_group = AppearanceGroup(self, app)
         advanced = Adw.PreferencesGroup()
         expander = Adw.ExpanderRow(title=_("Technical Details"))

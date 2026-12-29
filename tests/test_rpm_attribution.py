@@ -114,6 +114,88 @@ def test_unchanged_direct_application_is_manageable(installation):
     assert app.action == Action.UNINSTALL and app.update_action == UpdateAction.CHECK
 
 
+@pytest.fixture
+def merged_bins(installation, monkeypatch):
+    f = installation
+    commands = f.root / "usr/bin"
+    commands.mkdir(parents=True)
+    (f.root / "usr/sbin").symlink_to("bin")
+    (f.root / "bin").symlink_to("usr/bin")
+    (f.root / "sbin").symlink_to("usr/sbin")
+    monkeypatch.setattr(
+        "housekeeper.providers.rpm.COMMAND_ALIASES",
+        {
+            f.root / "bin": (commands,),
+            f.root / "sbin": (commands, f.root / "usr/sbin"),
+            f.root / "usr/sbin": (commands,),
+        },
+    )
+    return f
+
+
+@pytest.mark.parametrize("directory", ["usr/bin", "usr/sbin", "bin", "sbin"])
+def test_merged_bin_search_order_keeps_rpm_actions(merged_bins, monkeypatch, directory):
+    f = merged_bins
+    package = f.package("example")
+    f.file(package, "usr/libexec/example")
+    f.file(package, "usr/bin/example", link="../libexec/example")
+    desktop = f.desktop(package, "example %U")
+    monkeypatch.setenv("PATH", f"{f.root / directory}:{f.root / 'usr/bin'}")
+    app = f.record(desktop)
+    assert app.entries[0].executable == str(f.root / directory / "example")
+    assert app.action == Action.UNINSTALL and app.update_action == UpdateAction.CHECK
+    monkeypatch.setattr("housekeeper.providers.rpm.RpmIndex", f.index)
+    RpmProvider._validate_app(app)
+
+
+def test_merged_bin_keeps_exact_rpm_entry_authoritative(merged_bins):
+    f = merged_bins
+    package = f.package("example")
+    f.file(package, "usr/bin/example")
+    alias = f.root / "usr/sbin/example"
+    desktop = f.desktop(package, alias)
+    assert f.record(desktop).action == Action.UNINSTALL
+    # An explicit record for this spelling must not fall back to a matching digest elsewhere.
+    f.file(package, "usr/sbin/example")
+    package["filedigests"][-1] = ""
+    assert_blocked(f.record(desktop))
+
+
+@pytest.mark.parametrize("change", ["binary", "link", "directory", "redirect", "shadow"])
+def test_merged_bin_verification_rejects_changes(merged_bins, monkeypatch, change):
+    f = merged_bins
+    package = f.package("example")
+    target = f.file(package, "usr/libexec/example")
+    executable = f.file(package, "usr/bin/example", link="../libexec/example")
+    alias = f.root / "usr/sbin"
+    monkeypatch.setenv("PATH", str(alias))
+    desktop = f.desktop(package, "example")
+    app = f.record(desktop)
+    assert app.action == Action.UNINSTALL
+    if change == "binary":
+        target.write_text("modified")
+    elif change == "link":
+        # Even a different spelling of the same target must fail the RPM link check.
+        executable.unlink()
+        executable.symlink_to(target)
+    elif change == "directory":
+        alias.unlink()
+        alias.mkdir()
+        (alias / "example").symlink_to(executable)
+    elif change == "redirect":
+        # Even a packaged binary outside the system bin directories is not a valid alias.
+        alias.unlink()
+        alias.symlink_to(target.parent)
+    else:
+        shadow = f.root / "user-bin"
+        shadow.symlink_to(executable.parent)
+        monkeypatch.setenv("PATH", str(shadow))
+    assert_blocked(f.record(desktop))
+    monkeypatch.setattr("housekeeper.providers.rpm.RpmIndex", f.index)
+    with pytest.raises(ManagementError, match="changed"):
+        RpmProvider._validate_app(app)
+
+
 @pytest.mark.parametrize(
     "mutation", ["desktop", "binary", "symlink", "missing_digest", "unknown_hash"]
 )

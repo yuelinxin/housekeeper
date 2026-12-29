@@ -1,5 +1,19 @@
 # Validation record
 
+## v0.5.3 release checks — December 29, 2026
+
+- Meson built and staged Housekeeper 0.5.3. The local suite passed 853 tests.
+  One test skipped because the host lacks `dpkg-query`. AppStream, desktop
+  entry, GSettings, Ruff and mypy checks passed.
+- The GTK smoke suite passed in a headless Wayland session. Checks included
+  source versions and selection, the Installed badge and compact app details.
+  Firefox search omitted the retired Fedora Flatpak and kept both Flathub
+  installations and the current Fedora Flatpak.
+- Flatseal loaded all 16 custom icon names for six apps after migration.
+  With each of the four system command directories first in PATH, 39 of 41
+  RPM apps remained eligible for management and two stayed protected. No
+  packages were removed from the host.
+
 ## v0.5.2 release checks — December 26, 2026
 
 - Meson built and staged Housekeeper 0.5.2. Both SVGs match the source files.

@@ -5,7 +5,7 @@ from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk
+from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango
 
 from housekeeper.appearance import load_icon_image
 from housekeeper.i18n import _
@@ -538,6 +538,53 @@ class InstallSizeRow(Adw.ActionRow):
         load(target, cancel, done)
 
 
+def source_version(candidate, app):
+    """Use the same version in the source picker and the installation details."""
+    if app and app.version:
+        return app.version
+    if candidate.version or candidate.source in {"flatpak", "snap"}:
+        return candidate.version
+    # PackageKit IDs contain name;version;arch;repository.
+    return candidate.target.partition(";")[2].partition(";")[0]
+
+
+def source_labels(options, sources, installed_app):
+    """Show the repository first and distinguish otherwise identical choices."""
+    groups = {}
+    rows = []
+    for option in options:
+        app = installed_app(option) if option.installed else None
+        version = source_version(option, app) or _("Unknown")
+        if option.source == "flatpak":
+            title = option.origin or option.remote or _("Flatpak")
+            branch = option.target.rsplit("/", 1)[-1]
+            parts = (
+                _("Flatpak") if title != _("Flatpak") else "",
+                option.scope,
+                branch if branch != "stable" else "",
+            )
+            subtitle = " · ".join(part for part in parts if part)
+        elif option.source == "snap":
+            title, subtitle = option.origin or _("Snap Store"), ""
+        else:
+            title, subtitle = sources[option.source][0], option.origin
+        label = (title, subtitle, version)
+        groups.setdefault(label, []).append(option)
+        rows.append((option, label))
+
+    for option, label in rows:
+        title, subtitle, version = label
+        peers = groups[label]
+        # Different refs can have the same version and differ only in capitalization.
+        for field in ("remote", "name", "target", "context"):
+            if len(peers) == 1:
+                break
+            if len({getattr(o, field) for o in peers}) > 1:
+                subtitle = " · ".join(filter(None, (subtitle, getattr(option, field))))
+                peers = [o for o in peers if getattr(o, field) == getattr(option, field)]
+        yield option, title, subtitle, version
+
+
 class InstallDetailsPage(Adw.NavigationPage):
     """Confirms one installation: where it comes from, its options and Install."""
 
@@ -605,37 +652,37 @@ class InstallDetailsPage(Adw.NavigationPage):
         self.install_action = Gio.SimpleAction.new("confirm", None)
         self.install_action.connect("activate", self._install)
         actions.add_action(self.install_action)
-        self.source_action = Gio.SimpleAction.new_stateful(
-            "source", GLib.VariantType.new("u"), GLib.Variant.new_uint32(0)
-        )
-        self.source_action.connect("change-state", self._select_source)
-        actions.add_action(self.source_action)
         button = self.install_button
         button.insert_action_group("install", actions)
         button.set_action_name("install.confirm")
         button.set_can_shrink(True)
-        self.source_menu = Gio.Menu()
-        menu = Gio.Menu()
-        menu.append_section(_("Install From"), self.source_menu)
-        button.set_menu_model(menu)
-        popover = button.get_popover()
+        heading = Gtk.Label(label=_("Install From"), xalign=0, margin_start=12, margin_top=6)
+        heading.add_css_class("heading")
+        self.source_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        self.source_list.add_css_class("install-sources")
+        scroll = Gtk.ScrolledWindow(
+            child=self.source_list,
+            hscrollbar_policy=Gtk.PolicyType.NEVER,
+            propagate_natural_height=True,
+            max_content_height=360,
+            width_request=264,
+        )
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box.append(heading)
+        box.append(scroll)
+        popover = Gtk.Popover(child=box)
+        button.set_popover(popover)
         popover.set_halign(Gtk.Align.END)
         # Shift the menu by half the arrow's width so its base clears the rounded corner.
         popover.set_offset(-12 if popover.get_direction() == Gtk.TextDirection.RTL else 12, 0)
 
-    def _select_source(self, action, state):
-        if state.get_uint32() >= len(self.choice.options) or not self.install_button.get_visible():
+    def _select_source(self, row):
+        if not self.install_button.get_visible():
             return
-        action.set_state(state)
+        self.install_button.get_popover().popdown()
+        self.source_index = row.get_index()
+        row.radio.set_active(True)
         self._option_changed()
-
-    def _option_label(self, candidate):
-        if candidate.source == "snap":
-            label = candidate.origin or _("Snap Store")
-        else:
-            title = self.owner.sources[candidate.source][0]
-            label = f"{title} · {candidate.origin}" if candidate.origin else title
-        return _("%s (Installed)") % label if candidate.installed else label
 
     def _build_app(self, _value):
         self.gallery = None
@@ -661,13 +708,44 @@ class InstallDetailsPage(Adw.NavigationPage):
             self.icon_preview,
             choice.icon or ("application-x-executable" if choice.is_app else "package-x-generic"),
         )
-        self.source_menu.remove_all()
-        self.source_action.set_state(GLib.Variant.new_uint32(index))
-        for position, option in enumerate(choice.options):
-            # Menu labels use underscores for mnemonic keys. Repository IDs are literal.
-            item = Gio.MenuItem.new(self._option_label(option).replace("_", "__"), None)
-            item.set_action_and_target_value("install.source", GLib.Variant.new_uint32(position))
-            self.source_menu.append_item(item)
+        self.source_index = index
+        while row := self.source_list.get_first_child():
+            self.source_list.remove(row)
+        group = None
+        labels = source_labels(choice.options, self.owner.sources, self.page.installed_app)
+        for option, title, subtitle, version in labels:
+            row = Adw.ActionRow(title=title, subtitle=subtitle, use_markup=False, activatable=True)
+            row.connect("activated", self._select_source)
+            row.summary = " · ".join(filter(None, (title, subtitle, version)))
+            row.radio = Gtk.CheckButton(can_target=False, focusable=False)
+            if group is not None:
+                row.radio.set_group(group)
+            else:
+                group = row.radio
+            row.add_prefix(row.radio)
+            status = Gtk.Box(
+                orientation=Gtk.Orientation.VERTICAL, spacing=2, valign=Gtk.Align.CENTER
+            )
+            row.version_label = Gtk.Label(
+                label=version,
+                halign=Gtk.Align.END,
+                wrap=True,
+                wrap_mode=Pango.WrapMode.WORD_CHAR,
+                max_width_chars=16,
+            )
+            row.version_label.add_css_class("dim-label")
+            row.version_label.add_css_class("numeric")
+            status.append(row.version_label)
+            if option.installed:
+                badge = Gtk.Label(label=_("Installed"), halign=Gtk.Align.END)
+                badge.add_css_class("installed-badge")
+                status.append(badge)
+            row.add_suffix(status)
+            row.set_tooltip_text(
+                "\n".join(filter(None, (option.target, option.remote, option.context)))
+            )
+            self.source_list.append(row)
+        self.source_list.get_row_at_index(index).radio.set_active(True)
         self._option_changed()
 
     def _sync_gallery(self, *_args):
@@ -688,24 +766,27 @@ class InstallDetailsPage(Adw.NavigationPage):
     def candidate(self):
         if self.kind != "app":
             return None
-        return self.choice.options[self.source_action.get_state().get_uint32()]
+        return self.choice.options[self.source_index]
 
     def _option_changed(self):
         candidate = self.candidate
+        row = self.source_list.get_row_at_index(self.source_index)
+        label = row.summary
+        if candidate.installed:
+            label = _("%s (Installed)") % label
         self.install_button.set_dropdown_tooltip(
-            GLib.markup_escape_text(_("Install From") + "\n" + self._option_label(candidate))
+            GLib.markup_escape_text(_("Install From") + "\n" + label)
         )
         self._sync_gallery()
         snap = candidate.source == "snap"
         app = self.page.installed_app(candidate) if candidate.installed else None
-        version = app.version if app and app.version else candidate.version
+        version = source_version(candidate, app)
         if candidate.source in {"snap", "flatpak"}:
             package = candidate.target
         else:
             # A PackageKit ID reads "name;version;arch;repository".
-            name, package_version, arch, *_rest = [*candidate.target.split(";"), "", "", ""]
+            name, _version, arch, *_rest = [*candidate.target.split(";"), "", "", ""]
             package = " · ".join(v for v in (name, arch) if v)
-            version = version or package_version
         self._set_package_rows(package, candidate.developer, version, candidate.publisher)
         size = (
             app.software_size if app and app.software_size is not None else candidate.installed_size

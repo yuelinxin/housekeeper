@@ -48,7 +48,7 @@ class InstallCandidate:
     # AppStream ID shared by the same app in every source, and the app's one-line summary.
     app_id: str = ""
     summary: str = ""
-    # Where this copy comes from, such as a repository or Flatpak remote and scope.
+    # Display name of the repository, Flatpak remote or store.
     origin: str = ""
     # Search lists installed copies too, marked so they are shown rather than offered.
     installed: bool = False
@@ -59,6 +59,8 @@ class InstallCandidate:
     publisher: str = ""
     # The app itself, excluding downloads, shared dependencies and user data.
     installed_size: int | None = None
+    # The Flatpak installation label, separate from its exact path in context.
+    scope: str = ""
 
 
 # Installable files by extension. A .flatpakrepo adds a source rather than an app.
@@ -219,7 +221,7 @@ def group_candidates(query, results, order):
     preference = {source: index for index, source in enumerate(order)}
     groups = {}
     for source, candidates in results.items():
-        for rank, candidate in enumerate(candidates):
+        for rank, candidate in enumerate(dict.fromkeys(candidates)):
             groups.setdefault(app_key(candidate), []).append(
                 (preference.get(source, len(order)), rank, candidate)
             )

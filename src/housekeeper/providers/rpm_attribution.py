@@ -31,7 +31,7 @@ class RpmAttribution:
         return matches[0] if len(matches) == 1 else None
 
     def verified_file(self, path, package, seen=()):
-        path = Path(path)
+        path = self.index.package_path(path)
         if not path.is_absolute() or path in seen or len(seen) >= 16:
             return False
         header = self.header(path, package)

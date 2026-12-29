@@ -34,6 +34,16 @@
   <provides><binary>housekeeper</binary></provides>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.5.3" date="2026-12-29" type="stable">
+      <description>
+        <ul>
+          <li>Custom icons appear in Flatseal after you open Housekeeper in GNOME.</li>
+          <li>App details show fewer repeated fields and file paths.</li>
+          <li>Install From shows versions alongside the Installed badge and hides retired Flatpaks that have a replacement.</li>
+          <li>Eligible RPM apps regain their Uninstall button on systems with merged executable directories.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.5.2" date="2026-12-26" type="stable">
       <description>
         <p>Housekeeper’s tuxedo now appears larger in your launcher and dock. Both the color and monochrome icons keep their rounded corners without the extra transparent margins.</p>

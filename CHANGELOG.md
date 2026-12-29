@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.3 — 2026-12-29
+
+- Custom icons now appear in Flatseal and other sandboxed apps that use the
+  GNOME icon theme. Open Housekeeper once in GNOME to repair existing icons.
+- App details no longer repeat the same installation information or file paths.
+- The **Install From** menu shows each source’s version alongside the
+  **Installed** badge. If a source supplies no version, it shows **Unknown**.
+- Flatpak search hides retired apps that declare a replacement. You can still
+  manage installed copies.
+- Eligible RPM apps show **Uninstall** again when the system finds their
+  launcher through a directory linked to `/usr/bin`. Housekeeper still checks
+  package ownership, file contents and symbolic links before making changes.
+
 ## 0.5.2 — 2026-12-26
 
 - Housekeeper’s tuxedo now fills more of the icon in your launcher and dock.

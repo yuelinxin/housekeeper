@@ -281,21 +281,23 @@ def activate(app):
         button = details.install_button
         assert isinstance(button, Adw.SplitButton) and button.has_css_class("pill")
         assert button.is_sensitive() and button.get_popover() is not None
-        menu = button.get_menu_model().get_item_link(0, Gio.MENU_LINK_SECTION)
-        return [
-            menu.get_item_attribute_value(i, Gio.MENU_ATTRIBUTE_LABEL, None).get_string()
-            for i in range(menu.get_n_items())
-        ]
+        rows = [details.source_list.get_row_at_index(i) for i in range(len(details.choice.options))]
+        assert [i for i, row in enumerate(rows) if row.radio.get_active()] == [details.source_index]
+        return [(row.get_title(), row.get_subtitle()) for row in rows]
 
     def select_install_source(details, index):
-        button = details.install_button
-        menu = button.get_menu_model().get_item_link(0, Gio.MENU_LINK_SECTION)
-        action = menu.get_item_attribute_value(index, Gio.MENU_ATTRIBUTE_ACTION, None)
-        target = menu.get_item_attribute_value(index, Gio.MENU_ATTRIBUTE_TARGET, None)
+        row = details.source_list.get_row_at_index(index)
         with patch.object(window.service, "install") as install:
-            assert button.activate_action(action.get_string(), target)
+            row.emit("activate")
             install.assert_not_called()
-        assert details.source_action.get_state() == target
+        assert details.candidate == details.choice.options[index]
+        assert row.radio.get_active()
+
+    def source_versions(details):
+        return [
+            details.source_list.get_row_at_index(i).version_label.get_label()
+            for i in range(len(details.choice.options))
+        ]
 
     def click_install(details):
         # Click the primary button so GTK also activates the split button's action.
@@ -446,14 +448,13 @@ def activate(app):
                 icon=str(icon),
                 app_id="org.mozilla.firefox",
                 summary="Browse the web",
-                origin="Flathub · System",
+                origin="Flathub",
+                scope="System",
                 developer="Mozilla & contributors",
                 version="142.0",
                 installed_size=350000000,
             )
-            user = replace(
-                system, context="/home/user/flatpak", origin="Flathub · User", installed_size=None
-            )
+            user = replace(system, context="/home/user/flatpak", scope="User", installed_size=None)
             # Not the fixture inventory's installed "firefox" package.
             native = InstallCandidate(
                 window.native_source,
@@ -491,11 +492,12 @@ def activate(app):
             window.navigation.set_animate_transitions(False)
             page.results.emit("row-activated", first)
             details = window.navigation.get_visible_page()
-            repo = f"{window.sources[window.native_source][0]} · repo"
+            repo = (window.sources[window.native_source][0], "repo")
             assert details.candidate == native and install_sources(details) == [repo]
+            assert source_versions(details) == ["1"]
             found("flatpak", (system,), None)
             assert not page.request_timeout.banner.get_revealed()
-            assert install_sources(details) == ["Flatpak · Flathub · System", repo]
+            assert install_sources(details) == [("Flathub", "Flatpak · System"), repo]
             assert details.candidate == native
             found("snap", (), "Snap is not available on this system.")
             # A second remote replaces the first batch, keeping the same row and selection.
@@ -528,11 +530,12 @@ def activate(app):
         assert isinstance(details, InstallDetailsPage) and details.kind == "app"
         assert details.heading.get_label() == "Firefox"
         assert install_sources(details) == [
-            "Flatpak · Flathub · System",
-            "Flatpak · Flathub · User",
-            f"{window.sources[window.native_source][0]} · repo",
+            ("Flathub", "Flatpak · System"),
+            ("Flathub", "Flatpak · User"),
+            (window.sources[window.native_source][0], "repo"),
         ]
         assert details.candidate == install_fixture["system"]
+        assert source_versions(details) == ["142.0", "142.0", "1"]
         assert details.developer_row.get_title() == "Developer"
         assert not details.developer_row.get_use_markup()
         assert details.developer_row.get_subtitle() == "Mozilla & contributors"
@@ -685,7 +688,8 @@ def activate(app):
             publisher="Notes Studio",
         )
         details = page.open_choice(AppChoice((snap,)))
-        assert install_sources(details) == ["Snap Store"]
+        assert install_sources(details) == [("Snap Store", "")]
+        assert source_versions(details) == ["Unknown"]
         assert details.developer_row.get_title() == "Publisher"
         assert details.developer_row.get_subtitle() == "Notes Studio"
         assert not details.version_row.get_visible()
@@ -799,9 +803,12 @@ def activate(app):
         page.results.emit("row-activated", row)
         details = window.navigation.get_visible_page()
         assert install_sources(details) == [
-            f"{window.sources['rpm'][0]} · updates (Installed)",
-            "Flatpak · Flathub · System",
+            (window.sources["rpm"][0], "updates"),
+            ("Flathub", "Flatpak · System"),
         ]
+        assert badges(details.source_list.get_row_at_index(0)) == ["Installed"]
+        assert source_versions(details) == ["1.0", "142.0"]
+        assert not badges(details.source_list.get_row_at_index(1))
         button = details.install_button
         assert button.get_label() == "View Details" and details.install_action.get_enabled()
         assert details.version_row.get_subtitle() == "1.0"  # From the installed app.
@@ -824,7 +831,25 @@ def activate(app):
         details = window.navigation.get_visible_page()
         assert details.install_button.get_label() == "Installed"
         assert not details.install_action.get_enabled()
-        assert install_sources(details) == [f"{window.sources['rpm'][0]} (Installed)"]
+        assert install_sources(details) == [(window.sources["rpm"][0], "")]
+        # A single remote can list two refs differing only in case.
+        other = replace(
+            flatpak,
+            name="org.mozilla.Firefox",
+            target="app/org.mozilla.Firefox/x86_64/stable",
+            version="124.0",
+        )
+        details.update_sources(AppChoice((tool, flatpak, other)))
+        assert source_versions(details) == ["1", "142.0", "124.0"]
+        select_install_source(details, 2)
+        assert details.details_row.get_subtitle() == other.target
+        details.update_sources(AppChoice((tool, other, replace(flatpak, version="124.0"))))
+        assert details.candidate == other
+        assert install_sources(details)[1:] == [
+            ("Flathub", "Flatpak · System · org.mozilla.Firefox"),
+            ("Flathub", "Flatpak · System · org.mozilla.firefox"),
+        ]
+        select_install_source(details, 0)
         details.update_sources(AppChoice((tool, flatpak)))
         select_install_source(details, 1)
         assert details.candidate == flatpak and details.install_action.get_enabled()
@@ -856,13 +881,14 @@ def activate(app):
             title="Housekeeper",
             icon=str(ROOT / "data/icons/hicolor/scalable/apps" / f"{APP_ID}.svg"),
             summary="Manage installed applications",
-            origin="Flathub · System",
+            origin="Flathub",
+            scope="System",
             developer="Yuelin Xin",
             version="1.0",
             installed_size=5000000,
             screenshots=shots,
         )
-        single = replace(app, origin="Flathub · User", screenshots=shots[:1])
+        single = replace(app, scope="User", screenshots=shots[:1])
         broken = replace(app, origin="Test", screenshots=shots[1:2])
         empty = replace(app, origin="Other", screenshots=())
         window.install_page.open_choice(AppChoice((app, single, broken, empty)))
@@ -1450,7 +1476,8 @@ def activate(app):
             theme = icon_fixture["desktop"].get_string("icon-theme")
             assert theme.startswith("housekeeper-icons-")
             alias = icon_fixture["root"] / "data/icons" / theme / "scalable/apps/example.png"
-            assert alias.resolve() == icon
+            assert alias.resolve().is_relative_to(icon_fixture["root"] / "data/icons" / theme)
+            assert alias.read_bytes() == icon.read_bytes()
         else:
             assert not (icon_fixture["root"] / "data/icons").exists()
         assert group.icon_file.get_ancestor(Adw.ExpanderRow).get_title() == "Technical Details"
@@ -1636,6 +1663,29 @@ def activate(app):
         theme.emit("changed")
         assert group.icon_theme.get_subtitle() == theme.get_theme_name()
         original = window.detail_app
+        header = window.open_button.get_ancestor(AppHeader)
+        assert header.summary.get_label() == "RPM · System" and header.summary.get_selectable()
+        assert not header.summary.get_selection_bounds()[0]
+        # An AppImage can use its file path as both its ID and its resolved program.
+        location = "/opt/Example.AppImage"
+        fixture = replace(
+            original,
+            source=Source.APPIMAGE,
+            identity=location,
+            location=location,
+            scope="Unknown",
+            metadata={"entry_scope": "User"},
+            entries=[replace(original.entries[0], resolved_executable=location)],
+        )
+        with patch.object(window, "_property", wraps=window._property) as add_property:
+            window.show_details(fixture, replace=True)
+        properties = [call.args[1:3] for call in add_property.call_args_list]
+        assert not any(title in {"Source", "Scope"} for title, _ in properties)
+        assert ("Desktop Entry Scope", "User") in properties
+        assert ("Program", original.entries[0].executable) in properties
+        assert [title for title, value in properties if value == location] == [
+            "Installation Location"
+        ]
         unverified = replace(
             original,
             action=Action.NONE,

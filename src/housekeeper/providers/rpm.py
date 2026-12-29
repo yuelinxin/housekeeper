@@ -25,6 +25,13 @@ from housekeeper.models import (
 from housekeeper.providers.packages import byte_size
 from housekeeper.sorting import package_timestamp
 
+# Only these system command directories can stand in for an RPM path.
+COMMAND_ALIASES = {
+    Path("/bin"): (Path("/usr/bin"),),
+    Path("/sbin"): (Path("/usr/sbin"), Path("/usr/bin")),
+    Path("/usr/sbin"): (Path("/usr/bin"),),
+}
+
 
 def host_support(os_release=None, markers=None):
     if os_release is None:
@@ -110,7 +117,22 @@ class RpmIndex:
             self._cache[path] = packages
         return self._cache[path]
 
+    def package_path(self, path):
+        """Prefer the literal RPM path, then try a merged system bin directory."""
+        path = Path(path)
+        destinations = COMMAND_ALIASES.get(path.parent)
+        if destinations and not self._exact_headers(path):
+            # Resolve only the directory. The last component may be a packaged
+            # symlink whose literal target and owner still need verification.
+            directory = path.parent.resolve(strict=True)
+            if directory in destinations:
+                return directory / path.name
+        return path
+
     def headers(self, path):
+        return self._exact_headers(self.package_path(path))
+
+    def _exact_headers(self, path):
         if not hasattr(self, "_headers"):
             self._headers = {}
         path = str(path)

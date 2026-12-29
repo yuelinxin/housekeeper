@@ -448,11 +448,15 @@ def remote_candidates(fp, worker, installation, remote, scope):
             key[0],
             key[1],
             app_id=ref.get_name(),
-            origin=f"{remote.get_title() or remote.get_name()} · {scope}",
+            origin=remote.get_title() or remote.get_name(),
+            scope=scope,
             installed_size=installed_bytes(ref.get_installed_size()),
         )
         for ref in installation.list_remote_refs_sync(remote.get_name(), worker.cancel)
-        if ref.get_kind() == fp.RefKind.APP and ref.get_arch() == fp.get_default_arch()
+        if ref.get_kind() == fp.RefKind.APP
+        and ref.get_arch() == fp.get_default_arch()
+        # Retired IDs can still match both the catalogue and the fallback ID search.
+        and not (ref.get_eol() is not None and ref.get_eol_rebase())
     )
     _remote_refs[key] = (now, candidates)
     return candidates
@@ -550,11 +554,13 @@ def search_flatpak(worker, query, partial=None):
             worker.check_cancelled()
             warnings.append(str(error))
             continue
-        scope = (
-            _("User")
-            if installation.get_is_user()
-            else (_("System") + " · " + (installation.get_id() or "default"))
-        )
+        if installation.get_is_user():
+            scope = _("User")
+        else:
+            scope = _("System")
+            identifier = installation.get_id()
+            if identifier and identifier != "default":
+                scope = f"{scope} · {identifier}"
         for remote in sources:
             if remote.get_disabled() or remote.get_noenumerate():
                 continue
